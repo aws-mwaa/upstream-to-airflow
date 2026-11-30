@@ -33,6 +33,11 @@ Changelog
   ``wait_for_completion=False`` to restore the previous behaviour.
 
 .. note::
+  The CloudWatch log reader now lists the streams of a task's log, to show a deferred task's trigger logs
+  after it finishes. Reading logs needs the ``logs:DescribeLogStreams`` permission on the log group; without
+  it, a task's log is read from its own stream alone.
+
+.. note::
 
     ``BatchOperator`` supports durable execution and ``durable`` defaults to ``True``. A retry now
     reconnects to the Batch job the previous try submitted instead of submitting a new one. This
