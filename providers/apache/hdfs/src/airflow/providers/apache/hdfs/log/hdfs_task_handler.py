@@ -109,7 +109,9 @@ class HdfsRemoteLogIO(LoggingMixin):  # noqa: D101
                     for child, status in self.hook.get_conn().list(directory, status=True)
                     if child.startswith(name) and status.get("type") != "DIRECTORY"
                 )
-            except HdfsError:
+            except HdfsError as e:
+                if e.exception != "FileNotFoundException":
+                    messages.append(f"Could not list HDFS directory {directory}: {e}")
                 paths = [file_path] if self.hook.check_for_path(file_path) else []
         messages.extend(paths)
         logs = [self.hook.read_file(path).decode("utf-8") for path in paths]
