@@ -400,3 +400,58 @@ class TestOSSRemoteLogIOReadFolder:
 
         assert messages == ["triggers/trigger_id=8/"]
         assert logs is None
+
+
+class TestOSSRemoteLogIOStream:
+    STORED = {
+        "airflow/logs/triggers/trigger_id=7/triggerer_job_id=3/rotated/trigger.000001.log": "part 1\n",
+        "airflow/logs/triggers/trigger_id=7/triggerer_job_id=3/rotated/trigger.000002.log": "part 2a\npart 2b\n",
+        "airflow/logs/triggers/trigger_id=7/triggerer_job_id=3/trigger.log": "live\n",
+    }
+
+    def _stream(self, monkeypatch, tmp_path, path, stored, list_error=None):
+        io = OSSRemoteLogIO(
+            base_log_folder=tmp_path,
+            remote_base=f"oss://{MOCK_BUCKET_NAME}/airflow/logs",
+            delete_local_copy=False,
+        )
+        hook = mock.create_autospec(OSSHook, instance=True)
+        hook.key_exist.side_effect = lambda bucket, key: key in stored
+        hook.list_keys.side_effect = list_error or (
+            lambda bucket, prefix: [k for k in reversed(stored) if k.startswith(prefix)]
+        )
+        hook.read_key.side_effect = lambda bucket, key: stored[key]
+        # Patched for the whole test: the streams read the store when they are consumed, after stream() returns.
+        monkeypatch.setattr(OSSRemoteLogIO, "hook", property(lambda self: hook))
+        sources, streams = io.stream(path, None)
+        return hook, sources, streams
+
+    def test_stream_reads_each_object_only_when_its_lines_are_read(self, monkeypatch, tmp_path):
+        hook, sources, streams = self._stream(
+            monkeypatch, tmp_path, "triggers/trigger_id=7/triggerer_job_id=3/", self.STORED
+        )
+
+        assert sources == [
+            "triggers/trigger_id=7/triggerer_job_id=3/rotated/trigger.000001.log",
+            "triggers/trigger_id=7/triggerer_job_id=3/rotated/trigger.000002.log",
+            "triggers/trigger_id=7/triggerer_job_id=3/trigger.log",
+        ]
+        hook.read_key.assert_not_called()
+        assert list(streams[2]) == ["live"]
+        assert list(streams[1]) == ["part 2a", "part 2b"]
+        assert hook.read_key.call_count == 2
+
+    def test_stream_of_nothing_stored(self, monkeypatch, tmp_path):
+        _, sources, streams = self._stream(monkeypatch, tmp_path, "triggers/trigger_id=8/", {})
+
+        assert sources == ["triggers/trigger_id=8/"]
+        assert streams == []
+
+    def test_stream_names_a_failed_listing(self, monkeypatch, tmp_path):
+        stored = {"airflow/logs/dag/1.log": "task\n"}
+        _, sources, streams = self._stream(
+            monkeypatch, tmp_path, "dag/1.log", stored, list_error=_AccessDenied()
+        )
+
+        assert sources == ["Could not list OSS objects under dag/1.log: AccessDenied", "dag/1.log"]
+        assert [list(s) for s in streams] == [["task"]]

@@ -258,6 +258,53 @@ class TestHdfsTaskHandler:
         assert messages == ["No logs found on hdfs for ti=dummy_ti"]
         assert logs == []
 
+    @mock.patch.object(HdfsRemoteLogIO, "hook", new_callable=PropertyMock)
+    def test_hdfs_stream_reads_each_file_only_when_its_lines_are_read(self, mock_hook):
+        job_dir = os.path.join(self.hdfs_task_handler.io.remote_base, "triggers", "w")
+        listing = {
+            job_dir: [("trigger.log", {"type": "FILE"}), ("rotated", {"type": "DIRECTORY"})],
+            os.path.join(job_dir, "rotated"): [
+                ("trigger.000001.log", {"type": "FILE"}),
+                ("trigger.000002.log", {"type": "FILE"}),
+            ],
+        }
+        stored = {
+            "trigger.000001.log": b"part 1\n",
+            "trigger.000002.log": b"part 2a\npart 2b\n",
+            "trigger.log": b"live\n",
+        }
+        mock_hook.return_value.check_for_path.side_effect = lambda path: path in listing
+        mock_hook.return_value.get_conn.return_value.list.side_effect = lambda path, status: listing[path]
+        mock_hook.return_value.read_file.side_effect = lambda path: stored[os.path.basename(path)]
+
+        messages, streams = self.hdfs_task_handler.io.stream("triggers/w/", "dummy_ti")
+
+        assert len(messages) == 3
+        mock_hook.return_value.read_file.assert_not_called()
+        assert list(streams[2]) == ["live"]
+        assert list(streams[1]) == ["part 2a", "part 2b"]
+        assert mock_hook.return_value.read_file.call_count == 2
+
+    @mock.patch.object(HdfsRemoteLogIO, "hook", new_callable=PropertyMock)
+    def test_hdfs_stream_turns_an_unreadable_file_into_a_line(self, mock_hook):
+        mock_hook.return_value.get_conn.return_value.list.return_value = [("1.log", {"type": "FILE"})]
+        mock_hook.return_value.read_file.side_effect = HdfsError("Permission denied")
+
+        messages, streams = self.hdfs_task_handler.io.stream("1.log", "dummy_ti")
+
+        path = os.path.join(self.hdfs_task_handler.io.remote_base, "1.log")
+        assert messages == [path]
+        assert [list(s) for s in streams] == [[f"Could not read {path}: Permission denied"]]
+
+    @mock.patch.object(HdfsRemoteLogIO, "hook", new_callable=PropertyMock)
+    def test_hdfs_stream_of_nothing_stored(self, mock_hook):
+        mock_hook.return_value.check_for_path.return_value = False
+
+        messages, streams = self.hdfs_task_handler.io.stream("triggers/w/", "dummy_ti")
+
+        assert messages == ["No logs found on hdfs for ti=dummy_ti"]
+        assert streams == []
+
     @mock.patch("shutil.rmtree")
     def test_upload_absolute_path(self, mock_rmtree, ti):
         base_path = Path(self.local_log_location)

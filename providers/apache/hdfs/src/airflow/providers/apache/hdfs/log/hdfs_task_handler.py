@@ -37,7 +37,12 @@ from airflow.utils.log.logging_mixin import LoggingMixin
 if TYPE_CHECKING:
     from airflow.models.taskinstance import TaskInstance
     from airflow.sdk.types import RuntimeTaskInstanceProtocol as RuntimeTI
-    from airflow.utils.log.file_task_handler import LogMessages, LogSourceInfo
+    from airflow.utils.log.file_task_handler import (
+        LogMessages,
+        LogSourceInfo,
+        RawLogStream,
+        StreamingLogResponse,
+    )
 
 
 @attrs.define(kw_only=True)
@@ -93,29 +98,54 @@ class HdfsRemoteLogIO(LoggingMixin):  # noqa: D101
         """Returns WebHDFSHook."""
         return WebHDFSHook(webhdfs_conn_id=conf.get("logging", "REMOTE_LOG_CONN_ID"))
 
-    def read(self, relative_path: str, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages]:
-        messages = []
+    def _list_paths(self, relative_path: str) -> list[str]:
+        """Return the files of a log."""
         file_path = os.path.join(self.remote_base, relative_path)
         if relative_path.endswith("/"):
             # Every file under the directory, such as the rotated/ parts of an asset watcher's log.
             directory = file_path.rstrip("/")
-            paths = sorted(self._list_files(directory)) if self.hook.check_for_path(directory) else []
-        else:
-            # Every file the path is a prefix of, such as ``<task log>.trigger.<triggerer job id>.log``.
-            directory, name = os.path.split(file_path)
-            try:
-                paths = sorted(
-                    os.path.join(directory, child)
-                    for child, status in self.hook.get_conn().list(directory, status=True)
-                    if child.startswith(name) and status.get("type") != "DIRECTORY"
-                )
-            except HdfsError:
-                paths = [file_path] if self.hook.check_for_path(file_path) else []
-        messages.extend(paths)
+            return sorted(self._list_files(directory)) if self.hook.check_for_path(directory) else []
+        # Every file the path is a prefix of, such as ``<task log>.trigger.<triggerer job id>.log``.
+        directory, name = os.path.split(file_path)
+        try:
+            return sorted(
+                os.path.join(directory, child)
+                for child, status in self.hook.get_conn().list(directory, status=True)
+                if child.startswith(name) and status.get("type") != "DIRECTORY"
+            )
+        except HdfsError:
+            return [file_path] if self.hook.check_for_path(file_path) else []
+
+    def read(self, relative_path: str, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages]:
+        paths = self._list_paths(relative_path)
+        messages = list(paths)
         logs = [self.hook.read_file(path).decode("utf-8") for path in paths]
         if not logs:
             messages.append(f"No logs found on hdfs for ti={ti}")
         return messages, logs
+
+    def stream(self, relative_path: str, ti: RuntimeTI | None) -> StreamingLogResponse:
+        paths = self._list_paths(relative_path)
+        messages = list(paths)
+        if not paths:
+            messages.append(f"No logs found on hdfs for ti={ti}")
+            return messages, []
+        # The files are not read here: each generator reads its file on first use.
+        return messages, [self._hdfs_stream(path) for path in paths]
+
+    def _hdfs_stream(self, path: str) -> RawLogStream:
+        try:
+            log = self.hook.read_file(path).decode("utf-8")
+        except Exception as e:
+            # A line instead of an exception, so the other files of the same log are still read.
+            self.log.exception("Could not read %s", path)
+            yield f"Could not read {path}: {e}"
+            return
+        # Split like the lines read from a local file: on "\n" only, without the trailing newline.
+        lines = log.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        yield from lines
 
     def _list_files(self, directory: str) -> list[str]:
         """Return the files in ``directory``, recursing into subdirectories."""

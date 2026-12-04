@@ -35,7 +35,12 @@ from airflow.utils.log.logging_mixin import LoggingMixin
 
 if TYPE_CHECKING:
     from airflow.sdk.types import RuntimeTaskInstanceProtocol as RuntimeTI
-    from airflow.utils.log.file_task_handler import LogMessages, LogSourceInfo
+    from airflow.utils.log.file_task_handler import (
+        LogMessages,
+        LogSourceInfo,
+        RawLogStream,
+        StreamingLogResponse,
+    )
 
 
 @attrs.define(kw_only=True)
@@ -113,21 +118,38 @@ class OSSRemoteLogIO(LoggingMixin):  # noqa: D101
                 remote_conn_id,
             )
 
-    def read(self, relative_path, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages | None]:
-        messages: list[str] = []
+    def _list_paths(self, relative_path: str) -> tuple[list[str], list[str]]:
+        """List the objects of a log; if listing a single log fails, the messages say why."""
         if relative_path.endswith("/"):
             # Every object under the folder, such as an asset watcher's logs.
-            paths = self.oss_list(relative_path)
-        else:
-            # Every object the path is a prefix of, such as ``<task log>.trigger.<triggerer job id>.log``.
-            try:
-                paths = self.oss_list(relative_path)
-            except oss_exceptions.BaseError as e:
-                messages.append(f"Could not list OSS objects under {relative_path}: {e}")
-                paths = [relative_path] if self.oss_log_exists(relative_path) else []
+            return [], self.oss_list(relative_path)
+        # Every object the path is a prefix of, such as ``<task log>.trigger.<triggerer job id>.log``.
+        try:
+            return [], self.oss_list(relative_path)
+        except oss_exceptions.BaseError as e:
+            messages = [f"Could not list OSS objects under {relative_path}: {e}"]
+            return messages, [relative_path] if self.oss_log_exists(relative_path) else []
+
+    def read(self, relative_path, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages | None]:
+        messages, paths = self._list_paths(relative_path)
         if not paths:
             return [*messages, relative_path], None
         return [*messages, *paths], [self.oss_read(path, return_error=True) for path in paths]
+
+    def stream(self, relative_path: str, ti: RuntimeTI | None) -> StreamingLogResponse:
+        messages, paths = self._list_paths(relative_path)
+        if not paths:
+            return [*messages, relative_path], []
+        # The objects are not read here: each generator reads its object on first use.
+        return [*messages, *paths], [self._oss_stream(path) for path in paths]
+
+    def _oss_stream(self, remote_log_location: str) -> RawLogStream:
+        log = self.oss_read(remote_log_location, return_error=True) or ""
+        # Split like the lines read from a local file: on "\n" only, without the trailing newline.
+        lines = log.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        yield from lines
 
     def oss_list(self, remote_log_prefix) -> list[str]:
         """Return the locations under the base folder that start with ``remote_log_prefix``, sorted."""
