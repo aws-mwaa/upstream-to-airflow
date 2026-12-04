@@ -38,7 +38,12 @@ if TYPE_CHECKING:
 
     from airflow.models.taskinstance import TaskInstance
     from airflow.sdk.types import RuntimeTaskInstanceProtocol as RuntimeTI
-    from airflow.utils.log.file_task_handler import LogMessages, LogSourceInfo
+    from airflow.utils.log.file_task_handler import (
+        LogMessages,
+        LogSourceInfo,
+        RawLogStream,
+        StreamingLogResponse,
+    )
 
 
 @attrs.define
@@ -153,27 +158,29 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
 
         return self._build_legacy_url(blob_name)
 
-    def read(self, relative_path, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages | None]:
-        messages = []
-        logs = []
+    def _list_blobs(self, relative_path: str) -> tuple[list[str], list[str]]:
+        """List the blobs of a log; if the listing fails, the messages say why."""
         # TODO: fix this - "relative path" i.e currently REMOTE_BASE_LOG_FOLDER should start with "wasb"
         # unlike others with shceme in URL itself to identify the correct handler.
         # This puts limitations on ways users can name the base_path.
         prefix = os.path.join(self.remote_base, relative_path)
-        blob_names = []
         try:
             if relative_path.endswith("/"):
                 # Every blob under the directory, such as the rotated/ parts of an asset watcher's log.
-                blob_names = self.hook.get_blobs_list_recursive(
+                return [], self.hook.get_blobs_list_recursive(
                     container_name=self.wasb_container, prefix=prefix
                 )
-            else:
-                blob_names = self.hook.get_blobs_list(container_name=self.wasb_container, prefix=prefix)
+            return [], self.hook.get_blobs_list(container_name=self.wasb_container, prefix=prefix)
         except HttpResponseError as e:
-            messages.append(f"tried listing blobs with prefix={prefix} and container={self.wasb_container}")
-            messages.append(f"could not list blobs {e}")
             self.log.exception("can't list blobs")
+            return [
+                f"tried listing blobs with prefix={prefix} and container={self.wasb_container}",
+                f"could not list blobs {e}",
+            ], []
 
+    def read(self, relative_path, ti: RuntimeTI | None) -> tuple[LogSourceInfo, LogMessages | None]:
+        logs = []
+        messages, blob_names = self._list_blobs(relative_path)
         if blob_names:
             uris = (self._build_log_source_url(b) for b in blob_names)
             if AIRFLOW_V_3_0_PLUS:
@@ -195,6 +202,28 @@ class WasbRemoteLogIO(LoggingMixin):  # noqa: D101
                 )
                 self.log.exception("Could not read blob")
         return messages, logs
+
+    def stream(self, relative_path: str, ti: RuntimeTI | None) -> StreamingLogResponse:
+        messages, blob_names = self._list_blobs(relative_path)
+        if not blob_names:
+            return messages, []
+        names = sorted(blob_names)
+        # The blobs are not downloaded here: each generator downloads its blob on first use.
+        return [self._build_log_source_url(name) for name in names], [self._get_log_stream(n) for n in names]
+
+    def _get_log_stream(self, blob_name: str) -> RawLogStream:
+        try:
+            log = self.hook.read_file(self.wasb_container, blob_name)
+        except Exception as e:
+            # A line instead of an exception, so the other blobs of the same log are still read.
+            self.log.exception("Could not read blob")
+            yield f"Unable to read remote blob '{blob_name}' in container '{self.wasb_container}': {e}"
+            return
+        # Split like the lines read from a local file: on "\n" only, without the trailing newline.
+        lines = log.split("\n")
+        if lines[-1] == "":
+            lines.pop()
+        yield from lines
 
     def wasb_log_exists(self, remote_log_location: str) -> bool:
         """

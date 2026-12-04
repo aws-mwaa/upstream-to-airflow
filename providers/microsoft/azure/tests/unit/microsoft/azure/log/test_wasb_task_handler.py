@@ -258,6 +258,83 @@ class TestWasbTaskHandler:
         assert logs == ["read trigger.000001.log", "read trigger.log"]
         assert not any(message.startswith("Unable to read remote blob") for message in messages)
 
+    @mock.patch("airflow.providers.microsoft.azure.hooks.wasb.WasbHook")
+    def test_stream_downloads_each_blob_only_when_its_lines_are_read(self, mock_hook_cls):
+        mock_hook = mock_hook_cls.return_value
+        mock_hook.blob_service_client.primary_endpoint = "https://storage-account.blob.core.windows.net/"
+        mock_hook.blob_service_client.account_name = "storage-account"
+        mock_hook.get_blobs_list.return_value = ["abc/2.log", "abc/1.log"]
+        mock_hook.read_file.side_effect = lambda container_name, blob_name: f"{blob_name} a\n{blob_name} b\n"
+
+        sources, streams = self.wasb_task_handler.io.stream("abc", None)
+
+        assert sources == [
+            "https://storage-account.blob.core.windows.net/wasb-container/abc/1.log",
+            "https://storage-account.blob.core.windows.net/wasb-container/abc/2.log",
+        ]
+        mock_hook.read_file.assert_not_called()
+        assert list(streams[1]) == ["abc/2.log a", "abc/2.log b"]
+        mock_hook.read_file.assert_called_once_with(self.container_name, "abc/2.log")
+        assert list(streams[0]) == ["abc/1.log a", "abc/1.log b"]
+
+    @mock.patch("airflow.providers.microsoft.azure.hooks.wasb.WasbHook")
+    def test_stream_yields_the_lines_read_returns(self, mock_hook_cls):
+        mock_hook = mock_hook_cls.return_value
+        mock_hook.get_blobs_list.return_value = ["abc/1.log"]
+        mock_hook.read_file.return_value = 'first\n{"event": "second"}\n\nlast'
+
+        _, logs = self.wasb_task_handler.io.read("abc/1.log", None)
+        _, streams = self.wasb_task_handler.io.stream("abc/1.log", None)
+
+        assert list(streams[0]) == logs[0].split("\n") == ["first", '{"event": "second"}', "", "last"]
+
+    @mock.patch("airflow.providers.microsoft.azure.hooks.wasb.WasbHook")
+    def test_stream_answers_an_unreadable_blob_with_a_line_and_reads_the_others(self, mock_hook_cls, caplog):
+        mock_hook = mock_hook_cls.return_value
+        mock_hook.get_blobs_list.return_value = ["abc/1.log", "abc/2.log"]
+
+        def read_file(container_name, blob_name):
+            if blob_name == "abc/1.log":
+                raise ResourceNotFoundError("gone")
+            return "line\n"
+
+        mock_hook.read_file.side_effect = read_file
+
+        _, streams = self.wasb_task_handler.io.stream("abc", None)
+
+        with caplog.at_level(logging.ERROR):
+            assert [list(s) for s in streams] == [
+                ["Unable to read remote blob 'abc/1.log' in container 'wasb-container': gone"],
+                ["line"],
+            ]
+        assert "Could not read blob" in caplog.text
+
+    @mock.patch("airflow.providers.microsoft.azure.hooks.wasb.WasbHook")
+    def test_stream_of_a_directory_lists_its_blobs_recursively(self, mock_hook_cls):
+        mock_hook = mock_hook_cls.return_value
+        base = f"{self.wasb_task_handler.io.remote_base}/triggers/7/3"
+        mock_hook.get_blobs_list_recursive.return_value = [f"{base}/trigger.log", f"{base}/rotated/1.log"]
+        mock_hook.read_file.side_effect = lambda container_name, blob_name: blob_name.rsplit("/", 1)[-1]
+
+        _, streams = self.wasb_task_handler.io.stream("triggers/7/3/", None)
+
+        assert [list(s) for s in streams] == [["1.log"], ["trigger.log"]]
+        mock_hook.get_blobs_list.assert_not_called()
+
+    @pytest.mark.parametrize("listing_fails", [True, False])
+    @mock.patch("airflow.providers.microsoft.azure.hooks.wasb.WasbHook")
+    def test_stream_without_blobs(self, mock_hook_cls, listing_fails):
+        mock_hook = mock_hook_cls.return_value
+        if listing_fails:
+            mock_hook.get_blobs_list.side_effect = HttpResponseError("forbidden")
+        else:
+            mock_hook.get_blobs_list.return_value = []
+
+        sources, streams = self.wasb_task_handler.io.stream("abc/1.log", None)
+
+        assert streams == []
+        assert any(s.startswith("could not list blobs") for s in sources) is listing_fails
+
     def test_log_source_url_keeps_endpoint_path_and_removes_query_string(self):
         mock_hook = mock.MagicMock()
         mock_hook.blob_service_client.primary_endpoint = "http://127.0.0.1:10000/devstoreaccount1?sastoken"
