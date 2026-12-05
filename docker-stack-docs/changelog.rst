@@ -45,7 +45,8 @@ Airflow 3.4.1
 ~~~~~~~~~~~~~
 
   * The released images carry an SBOM, a build provenance attestation, OCI annotations naming their base
-    image, and a Sigstore-signed SLSA provenance that covers them. See :doc:`security-supply-chain`.
+    image, a Sigstore-signed SLSA provenance that covers them, and a Sigstore-signed SBOM of each platform
+    image. See :doc:`security-supply-chain`.
 
 Airflow 3.4.0
 ~~~~~~~~~~~~~
