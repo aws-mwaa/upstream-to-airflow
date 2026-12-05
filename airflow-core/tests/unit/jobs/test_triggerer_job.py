@@ -1710,6 +1710,82 @@ def test_trigger_logger_fd_closed_when_upload_to_remote_raises(jobless_superviso
     assert 42 not in jobless_supervisor.running_triggers
 
 
+class TestFinishedTriggerLastLines:
+    """A finished trigger's last lines can still be waiting on the log socket when its report arrives."""
+
+    @pytest.fixture
+    def log_socket(self, jobless_supervisor, mocker):
+        mocker.patch("airflow.sdk.log.configure_logging")
+        mocker.patch("airflow.sdk.log.logging_processors")
+        read_sock, write_sock = socketpair()
+        selector = selectors.DefaultSelector()
+        jobless_supervisor.selector = selector
+        jobless_supervisor._open_sockets[read_sock] = "logs"
+        reader = supervisor.make_buffered_socket_reader(
+            jobless_supervisor._process_log_messages_from_subprocess(),
+            on_close=jobless_supervisor._on_socket_closed,
+        )
+        selector.register(read_sock, selectors.EVENT_READ, reader)
+        yield write_sock
+        write_sock.close()
+        read_sock.close()
+        selector.close()
+
+    @staticmethod
+    def _line(event: str, trigger_id: int = 42) -> bytes:
+        return msgspec.json.encode({"event": event, "level": "info", "trigger_id": trigger_id}) + b"\n"
+
+    def test_last_lines_reach_the_trigger_log_before_it_is_closed(
+        self, jobless_supervisor, log_socket, mocker, cap_structlog
+    ):
+        trigger_logger = mocker.Mock(spec=FilteringBoundLogger)
+        factory = mocker.MagicMock(spec=TriggerLoggingFactory, return_value=trigger_logger)
+        factory.close.side_effect = lambda: trigger_logger.log(20, "closed")
+        jobless_supervisor.logger_cache[42] = factory
+        jobless_supervisor.running_triggers.add(42)
+        # More than one read's worth, as after a stall.
+        events = [f"line {n:03d} {'x' * 80}" for n in range(100)] + [
+            "Trigger fired event",
+            "trigger completed",
+        ]
+        log_socket.sendall(b"".join(self._line(e) for e in events))
+
+        jobless_supervisor._handle_request(
+            messages.TriggerStateChanges(finished=[42]), log=MagicMock(spec=FilteringBoundLogger), req_id=0
+        )
+
+        assert [c.args[1] for c in trigger_logger.log.call_args_list] == [*events, "closed"]
+        assert not {e["event"] for e in cap_structlog} & set(events)
+        assert 42 not in jobless_supervisor.logger_cache
+
+    def test_reads_only_what_was_queued_while_the_runner_keeps_logging(
+        self, jobless_supervisor, log_socket, mocker
+    ):
+        trigger_logger = mocker.Mock(spec=FilteringBoundLogger)
+        jobless_supervisor.logger_cache[42] = mocker.MagicMock(
+            spec=TriggerLoggingFactory, return_value=trigger_logger
+        )
+        sock = next(iter(jobless_supervisor._open_sockets))
+        read, on_close = jobless_supervisor.selector.get_key(sock).data
+        reads = 0
+
+        def read_while_the_runner_logs(view):
+            nonlocal reads
+            reads += 1
+            if reads > 1000:
+                pytest.fail("kept reading from a socket that never runs empty")
+            log_socket.sendall(self._line("logged meanwhile", trigger_id=7))
+            return read(view)
+
+        jobless_supervisor.selector.modify(sock, selectors.EVENT_READ, (read_while_the_runner_logs, on_close))
+        log_socket.sendall(self._line("trigger completed"))
+
+        jobless_supervisor._read_queued_log_lines()
+
+        assert reads == 1
+        trigger_logger.log.assert_called_once_with(20, "trigger completed")
+
+
 SHUT_RD_KEEPS_QUEUED_DATA = sys.platform != "darwin"
 
 

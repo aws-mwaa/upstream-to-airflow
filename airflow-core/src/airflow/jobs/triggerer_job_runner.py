@@ -16,8 +16,10 @@
 # under the License.
 from __future__ import annotations
 
+import array
 import asyncio
 import contextvars
+import fcntl
 import functools
 import gc
 import json
@@ -27,6 +29,7 @@ import os
 import selectors
 import signal
 import sys
+import termios
 import threading
 import time
 from collections import Counter, deque
@@ -47,6 +50,7 @@ from typing import (
     NotRequired,
     TextIO,
     TypedDict,
+    cast,
 )
 from uuid import uuid4
 
@@ -680,6 +684,21 @@ class WatcherLoggingFactory(TriggerLoggingFactory):
                 upload_watcher_log_file(handler, relative_path, path)
 
 
+class _QueuedBytes:
+    """Reads from a socket at most the bytes that were queued on it when this was created."""
+
+    def __init__(self, sock: socket) -> None:
+        self._sock = sock
+        queued = array.array("i", [0])
+        fcntl.ioctl(sock.fileno(), termios.FIONREAD, queued)
+        self.left = queued[0]
+
+    def recv_into(self, buffer: bytearray, nbytes: int = 0, flags: int = 0) -> int:
+        n = self._sock.recv_into(buffer, min(nbytes or len(buffer), self.left), flags)
+        self.left -= n
+        return n
+
+
 @attrs.define(kw_only=True)
 class TriggerRunnerSupervisor(WatchedSubprocess):
     """
@@ -847,6 +866,9 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
                 for trigger_id, _ in msg.failures:
                     self.failure_tracker.record_failure(trigger_id, now)
                     self.recovered_triggers.discard(trigger_id)
+            if msg.finished:
+                # The runner logs a trigger's last lines before it reports the trigger finished.
+                self._read_queued_log_lines()
             for id in msg.finished or ():
                 self.running_triggers.discard(id)
                 self.cancelling_triggers.discard(id)
@@ -959,6 +981,26 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
                 trigger_id=trigger_id,
                 error=str(error),
             )
+
+    def _read_queued_log_lines(self) -> None:
+        """
+        Handle the log lines already waiting on the runner's log socket.
+
+        Only the bytes queued when called are read, so a runner that keeps logging can't keep it going.
+        """
+        sock = next((s for s, kind in self._open_sockets.items() if kind == "logs"), None)
+        if sock is None:
+            return
+        try:
+            read, on_close = self.selector.get_key(sock).data
+        except KeyError:
+            return
+        queued = _QueuedBytes(sock)
+        while queued.left > 0:
+            if not read(cast("socket", queued)):
+                on_close(sock)
+                sock.close()
+                return
 
     def _shutdown_socket_reads(self) -> None:
         """
