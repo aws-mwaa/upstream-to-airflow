@@ -143,6 +143,21 @@ def test_clean_unused_callback_lookup_uses_callback_trigger_index(session):
     assert any("callback" in row and "idx_callback_trigger_id" in row for row in plan), plan
 
 
+def test_deleted_trigger_id_is_not_reused(session):
+    trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+    session.add(trigger)
+    session.commit()
+    deleted_id = trigger.id
+    session.delete(trigger)
+    session.commit()
+
+    new_trigger = Trigger(classpath="airflow.triggers.testing.SuccessTrigger", kwargs={})
+    session.add(new_trigger)
+    session.commit()
+
+    assert new_trigger.id > deleted_id
+
+
 def test_fetch_assignments_maps_surviving_rows_to_their_triggerer(session):
     owned = Trigger(classpath="airflow.triggers.testing.SuccessTrigger1", kwargs={})
     owned.triggerer_id = 42
