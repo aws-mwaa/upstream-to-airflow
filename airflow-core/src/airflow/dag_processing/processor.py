@@ -42,7 +42,7 @@ from airflow.callbacks.callback_requests import (
 from airflow.configuration import conf
 from airflow.dag_processing.bundles.base import BundleVersionLock
 from airflow.dag_processing.dagbag import BundleDagBag, DagBag, LangSDKSerializedDAG
-from airflow.sdk.exceptions import TaskNotFound
+from airflow.sdk.exceptions import ParamValidationError, TaskNotFound
 from airflow.sdk.execution_time import supervisor, task_runner
 from airflow.sdk.execution_time.comms import (
     CommsDecoder,
@@ -524,7 +524,16 @@ def _execute_dag_callbacks(
                     max_tries=task.retries,
                 ),
             )
-            context = runtime_ti.get_template_context()
+            try:
+                context = runtime_ti.get_template_context()
+            except ParamValidationError as e:
+                # The run already happened with this conf; the callback must still tell the user about it.
+                log.warning(
+                    "The Dag's params don't validate for this run, so the callback gets them unvalidated",
+                    dag_id=request.dag_id,
+                    error=str(e),
+                )
+                context = runtime_ti.get_template_context(validate_params=False)
             context["reason"] = request.msg
 
     context["callback"] = CallbackMeta(source=CallbackSource.DAG)

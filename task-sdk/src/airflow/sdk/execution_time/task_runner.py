@@ -334,7 +334,7 @@ class RuntimeTaskInstance(TaskInstance):
     __rich_repr__.angular = True  # type: ignore[attr-defined]
 
     @detail_span("get_template_context")
-    def get_template_context(self) -> Context:
+    def get_template_context(self, *, validate_params: bool = True) -> Context:
         # TODO: Move this to `airflow.sdk.execution_time.context`
         #   once we port the entire context logic from airflow/utils/context.py ?
         from airflow.sdk.plugins_manager import integrate_macros_plugins
@@ -349,7 +349,9 @@ class RuntimeTaskInstance(TaskInstance):
                 team_name=from_server.dag_run.team_name, multi_team=bool(from_server.multi_team)
             )
 
-        validated_params = process_params(self.task.dag, self.task, dag_run_conf, suppress_exception=False)
+        params = process_params(
+            self.task.dag, self.task, dag_run_conf, suppress_exception=False, validate=validate_params
+        )
 
         # Cache the context object, which ensures that all calls to get_template_context
         # are operating on the same context object.
@@ -367,7 +369,7 @@ class RuntimeTaskInstance(TaskInstance):
                 "outlet_events": OutletEventAccessors(),
                 "inlet_events": InletEventsAccessors(self.task.inlets),
                 "macros": macros_accessor,
-                "params": validated_params,
+                "params": params,
                 # TODO: Make this go through Public API longer term.
                 # "test_mode": task_instance.test_mode,
                 "var": {

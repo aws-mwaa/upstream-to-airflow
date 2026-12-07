@@ -23,10 +23,13 @@ from unittest import mock
 import pytest
 from jsonschema import FormatChecker
 
-from airflow.sdk.definitions.param import Param, ParamsDict
+from airflow.sdk import DAG, BaseOperator
+from airflow.sdk.definitions.param import Param, ParamsDict, process_params
 from airflow.sdk.exceptions import ParamValidationError, RemovedInAirflow4Warning
 from airflow.serialization.definitions.param import SerializedParam
 from airflow.serialization.serialized_objects import BaseSerialization
+
+from tests_common.test_utils.config import conf_vars
 
 
 class TestParam:
@@ -403,3 +406,23 @@ class TestParamsDict:
                 "key2": Param("value", source="task"),
             }
         )
+
+
+class TestProcessParams:
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            pytest.param("True", {"x": 5, "y": 2, "z": None, "extra": 1}, id="conf-overrides-params"),
+            pytest.param("False", {"x": "a", "y": 2, "z": None}, id="conf-ignored"),
+        ],
+    )
+    def test_without_validation_returns_the_values_unvalidated(self, overrides, expected):
+        with DAG(dag_id="d", params={"x": Param("a", type="string"), "y": 1, "z": Param(type="string")}):
+            task = BaseOperator(task_id="t", params={"y": 2})
+
+        with conf_vars({("core", "dag_run_conf_overrides_params"): overrides}):
+            params = process_params(
+                task.dag, task, {"x": 5, "extra": 1}, suppress_exception=False, validate=False
+            )
+
+        assert params == expected

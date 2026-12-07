@@ -77,7 +77,7 @@ from airflow.dag_processing.processor import (
 )
 from airflow.models import DagRun
 from airflow.models.dagwarning import DagWarning
-from airflow.sdk import DAG, BaseOperator, task_group
+from airflow.sdk import DAG, BaseOperator, Param, task_group
 from airflow.sdk.api.client import Client
 from airflow.sdk.api.datamodels._generated import ConnectionResponse, DagRunState, VariableResponse
 from airflow.sdk.definitions._internal.loop import create_loop
@@ -1440,6 +1440,74 @@ class TestExecuteDagCallbacks:
         from airflow.sdk.definitions.context import CallbackSource
 
         assert context_received["callback"].source is CallbackSource.DAG
+
+    def test_execute_dag_callbacks_runs_with_unvalidated_params_and_the_full_context(
+        self, spy_agency, cap_structlog
+    ):
+        """Params that no longer validate don't skip the callback; it gets them unvalidated, with a warning."""
+        received = []
+        with DAG(
+            dag_id="test_dag",
+            params={"x": Param("a", type="string")},
+            on_failure_callback=received.append,
+        ) as dag:
+            BaseOperator(task_id="test_task", params={"t": 1})
+
+        def fake_collect_dags(self, *args, **kwargs):
+            self.dags[dag.dag_id] = dag
+
+        spy_agency.spy_on(DagBag.collect_dags, call_fake=fake_collect_dags, owner=DagBag)
+        dagbag = DagBag()
+        dagbag.collect_dags()
+
+        now = timezone.utcnow()
+        for conf in ({"x": "b"}, {"x": 5}):
+            dag_run = DRDataModel(
+                dag_id="test_dag",
+                run_id="test_run",
+                logical_date=now,
+                data_interval_start=now,
+                data_interval_end=now,
+                run_after=now,
+                start_date=now,
+                end_date=None,
+                run_type="manual",
+                state="failed",
+                consumed_asset_events=[],
+                partition_key=None,
+                conf=conf,
+            )
+            last_ti = TIDataModel(
+                id=uuid.uuid4(),
+                dag_id="test_dag",
+                task_id="test_task",
+                run_id="test_run",
+                map_index=-1,
+                try_number=1,
+                dag_version_id=uuid.uuid4(),
+            )
+            request = DagCallbackRequest(
+                filepath="test.py",
+                dag_id="test_dag",
+                run_id="test_run",
+                bundle_name="testing",
+                bundle_version=None,
+                context_from_server=DagRunContext(dag_run=dag_run, last_ti=last_ti),
+                is_failure_callback=True,
+                msg="Test failure message",
+            )
+            _execute_dag_callbacks(dagbag, request, structlog.get_logger())
+
+        valid, invalid = received
+        assert invalid["params"] == {"x": 5, "t": 1}
+        assert invalid.keys() == valid.keys()
+        assert invalid["task_instance_key_str"] == f"test_dag__test_task__{now:%Y%m%d}"
+        assert invalid["ti"].task_id == "test_task"
+        assert invalid["reason"] == "Test failure message"
+        (warning,) = [
+            log for log in cap_structlog if log["event"].startswith("The Dag's params don't validate")
+        ]
+        assert warning["error"].startswith("Invalid input for param x: 5 is not of type 'string'")
 
     def test_execute_dag_callbacks_missing_last_ti_task_falls_back_to_minimal_context(self, spy_agency):
         """A removed last_ti task must not drop the callback; it runs with the minimal context."""

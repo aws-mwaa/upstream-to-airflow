@@ -1,0 +1,7 @@
+Dag success and failure callbacks run when the run's conf no longer validates against the Dag's params
+
+A Dag's ``on_success_callback`` and ``on_failure_callback`` used to be skipped, with only
+"Failed to execute callback request" in the Dag processor log, when the run's conf no longer validated against the
+Dag's params, for example after a param's type changed. They now run with the usual context, where ``params`` is
+the Dag's and the task's defaults overridden by the run's conf, unvalidated, and a warning with the validation
+error goes to the Dag processor log.

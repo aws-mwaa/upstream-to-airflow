@@ -388,8 +388,13 @@ def process_params(
     dagrun_conf: dict[str, Any] | None,
     *,
     suppress_exception: bool,
+    validate: bool = True,
 ) -> dict[str, Any]:
-    """Merge, validate params, and convert them into a simple dict."""
+    """
+    Merge, validate params, and convert them into a simple dict.
+
+    With ``validate=False``, return the defaults overridden by the run's conf without validating them.
+    """
     from airflow.sdk.configuration import conf
 
     dagrun_conf = dagrun_conf or {}
@@ -399,6 +404,10 @@ def process_params(
         params.update(dag.params)
     if task.params:
         params.update(task.params)
+    if not validate:
+        if not conf.getboolean("core", "dag_run_conf_overrides_params"):
+            dagrun_conf = {}
+        return {k: p.value if is_arg_set(p.value) else None for k, p in params.items()} | dagrun_conf
     if conf.getboolean("core", "dag_run_conf_overrides_params") and dagrun_conf:
         logger.debug("Updating task params (%s) with DagRun.conf (%s)", params, dagrun_conf)
         params.update(dagrun_conf)
