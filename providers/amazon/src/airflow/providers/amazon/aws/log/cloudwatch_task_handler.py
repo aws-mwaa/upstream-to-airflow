@@ -110,7 +110,7 @@ class CloudWatchRemoteLogIO(LoggingMixin):  # noqa: D101
         init=False, default=None, repr=False
     )
     _closed: bool = attrs.field(init=False, default=False, repr=False)
-    _stream_names: OrderedDict[tuple, tuple[float, list[str]]] = attrs.field(
+    _stream_names: OrderedDict[tuple, tuple[tuple, float, list[str]]] = attrs.field(
         init=False, factory=OrderedDict, repr=False
     )
     _stream_names_lock: threading.Lock = attrs.field(init=False, factory=threading.Lock, repr=False, eq=False)
@@ -329,19 +329,21 @@ class CloudWatchRemoteLogIO(LoggingMixin):  # noqa: D101
 
     def _list_task_log_stream_names(self, relative_path: str, ti: RuntimeTI, job_id: int | None) -> list[str]:
         """
-        List a task log's streams, reusing a listing for a minute while its state and triggerer job stay.
+        List a task log's streams, reusing the last listing for a minute while the task stays where it was.
 
-        A new trigger stream comes with a new state or triggerer job, as the current job's stream is read
-        live while the task is deferred. The minute covers a stream whose first upload comes late.
+        A new trigger stream comes with a new triggerer job or a new deferral, and the task queues again
+        after each deferral. The current job's stream is read live while the task is deferred. The minute
+        covers a stream whose first upload comes late.
         """
-        key = (relative_path, getattr(ti, "try_number", None), getattr(ti, "state", None), job_id)
+        key = (relative_path, getattr(ti, "try_number", None))
+        seen = (getattr(ti, "state", None), job_id, getattr(ti, "queued_dttm", None))
         with self._stream_names_lock:
             cached = self._stream_names.get(key)
-        if cached and time.monotonic() - cached[0] < _STREAM_NAMES_TTL:
-            return cached[1]
+        if cached and cached[0] == seen and time.monotonic() - cached[1] < _STREAM_NAMES_TTL:
+            return cached[2]
         names = self._list_log_stream_names(relative_path)
         with self._stream_names_lock:
-            self._stream_names[key] = (time.monotonic(), names)
+            self._stream_names[key] = (seen, time.monotonic(), names)
             while len(self._stream_names) > _STREAM_NAMES_MAX_ENTRIES:
                 self._stream_names.popitem(last=False)
         return names

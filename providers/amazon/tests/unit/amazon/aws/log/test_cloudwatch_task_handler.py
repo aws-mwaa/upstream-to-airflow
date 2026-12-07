@@ -567,13 +567,14 @@ class TestCloudRemoteLogIO:
         assert _events(logs) == ["w"]
 
     @staticmethod
-    def _deferred_ti(state=State.DEFERRED, job_id=4):
+    def _deferred_ti(state=State.DEFERRED, job_id=4, queued_dttm=dt(2026, 1, 1, tzinfo=UTC)):
         return mock.create_autospec(
             TaskInstance,
             instance=True,
             state=state,
             next_method="resume",
             try_number=1,
+            queued_dttm=queued_dttm,
             triggerer_job=mock.Mock(spec=Job, id=job_id),
             end_date=None,
         )
@@ -626,6 +627,43 @@ class TestCloudRemoteLogIO:
             _, logs = subject.stream("dag_id=a/attempt=1.log", self._deferred_ti(**second_ti))
 
         assert mock_list.call_count == 2
+        assert _events(logs) == names
+
+    @pytest.mark.parametrize(
+        "reads_between",
+        [
+            pytest.param([{"job_id": 5}], id="read-while-deferred"),
+            pytest.param([], id="not-read-while-deferred"),
+        ],
+    )
+    def test_stream_lists_again_after_another_deferral(self, reads_between):
+        names = [f"dag_id=a/attempt=1.log{suffix}" for suffix in ("", ".trigger.4.log", ".trigger.5.log")]
+        _put_events("tasks", {name: [name] for name in names[:2]})
+        subject = _subject()
+
+        with mock.patch.object(
+            CloudWatchRemoteLogIO,
+            "_list_log_stream_names",
+            autospec=True,
+            side_effect=_real_list_log_stream_names,
+        ) as mock_list:
+            subject.stream(names[0], self._deferred_ti(state=State.RUNNING))
+            for ti in reads_between:
+                subject.stream(names[0], self._deferred_ti(**ti))
+            conn = boto3.client("logs", region_name="us-west-2")
+            conn.create_log_stream(logGroupName="tasks", logStreamName=names[2])
+            conn.put_log_events(
+                logGroupName="tasks",
+                logStreamName=names[2],
+                logEvents=[
+                    {"timestamp": int(time.time() * 1000), "message": json.dumps({"event": names[2]})}
+                ],
+            )
+            _, logs = subject.stream(
+                names[0], self._deferred_ti(state=State.RUNNING, queued_dttm=dt(2026, 1, 2, tzinfo=UTC))
+            )
+
+        assert mock_list.call_count == 2 + len(reads_between)
         assert _events(logs) == names
 
     @mock.patch("airflow.providers.amazon.aws.log.cloudwatch_task_handler._STREAM_NAMES_TTL", 0)
