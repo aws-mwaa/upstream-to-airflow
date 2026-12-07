@@ -160,6 +160,30 @@ def test_fetch_assignments_maps_surviving_rows_to_their_triggerer(session):
     assert Trigger.fetch_assignments(set()) == {}
 
 
+def test_fetch_watched_assets_maps_triggers_to_their_assets(session):
+    shared = Trigger(classpath="airflow.triggers.testing.SuccessTrigger1", kwargs={})
+    single = Trigger(classpath="airflow.triggers.testing.SuccessTrigger2", kwargs={})
+    no_assets = Trigger(classpath="airflow.triggers.testing.SuccessTrigger3", kwargs={})
+    session.add_all([shared, single, no_assets])
+    session.commit()
+    asset_a = AssetModel(name="asset_a", uri="s3://bucket/a")
+    asset_b = AssetModel(name="asset_b", uri="s3://bucket/b")
+    asset_c = AssetModel(name="asset_c", uri="s3://bucket/c")
+    asset_a.add_trigger(shared, "watcher_a")
+    asset_b.add_trigger(shared, "watcher_b")
+    asset_c.add_trigger(single, "watcher_c")
+    session.add_all([asset_a, asset_b, asset_c])
+    session.commit()
+
+    watched_assets = Trigger.fetch_watched_assets({shared.id, single.id, no_assets.id})
+
+    assert watched_assets == {
+        shared.id: {"asset_a": "s3://bucket/a", "asset_b": "s3://bucket/b"},
+        single.id: {"asset_c": "s3://bucket/c"},
+    }
+    assert Trigger.fetch_watched_assets(set()) == {}
+
+
 def test_clean_unused(session, dag_maker):
     """
     Tests that unused triggers (those with no task instances referencing them)

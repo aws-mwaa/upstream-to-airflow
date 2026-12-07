@@ -495,6 +495,8 @@ class messages:
         # since the previous sync; the runner releases the matching broker
         # advances on receipt.
         events_persisted: list[int] | None = None
+        # Running watcher triggers whose assets changed, with their assets now
+        watched_assets: dict[int, dict[str, str]] | None = None
 
 
 ToTriggerRunner = Annotated[
@@ -733,6 +735,8 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
 
     # Watcher triggers' watched assets by trigger ID, so their lines can carry them.
     watched_assets: dict[int, dict[str, str]] = attrs.field(factory=dict, init=False)
+    # Running watcher triggers whose assets changed since the last state sync.
+    changed_watched_assets: dict[int, dict[str, str]] = attrs.field(factory=dict, init=False)
 
     # A list of triggers that we have told the async process to cancel. We keep them here until we receive the
     # FinishedTriggers message
@@ -868,7 +872,9 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
                 to_cancel=self.cancelling_triggers,
                 to_release=self.releasing_triggers,
                 events_persisted=events_persisted or None,
+                watched_assets=self.changed_watched_assets or None,
             )
+            self.changed_watched_assets = {}
 
             # Pull out of these dequeues in a thread-safe manner
             while self.creating_triggers:
@@ -1075,6 +1081,15 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         )
         ids = Trigger.ids_for_triggerer(self.job.id, queues=self.queues, team_name=self.team_name)
         self.update_triggers(set(ids))
+        self.refresh_watched_assets()
+
+    def refresh_watched_assets(self) -> None:
+        """Pass on assets that joined or left a running watcher trigger, without restarting it."""
+        if not (trigger_ids := self.running_triggers & self.watched_assets.keys()):
+            return
+        for trigger_id, assets in Trigger.fetch_watched_assets(trigger_ids).items():
+            if assets != self.watched_assets[trigger_id]:
+                self.watched_assets[trigger_id] = self.changed_watched_assets[trigger_id] = assets
 
     def handle_events(self):
         """Dispatch outbound events to the Trigger model which pushes them to the relevant task instances."""
@@ -1626,6 +1641,7 @@ class TriggerDetails(TypedDict):
     task: asyncio.Task
     is_watcher: bool
     is_asset_watcher: NotRequired[bool]
+    asset_state_store: NotRequired[_TriggerAssetStateStoreAccessors | None]
     name: str
     events: int
 
@@ -1988,10 +2004,12 @@ class TriggerRunner:
             trigger_instance.triggerer_job_id = self.job_id
             trigger_instance.timeout_after = workload.timeout_after
 
+            asset_state_store = None
             if isinstance(trigger_instance, BaseEventTrigger) and workload.watched_assets:
-                trigger_instance.asset_state_store = _TriggerAssetStateStoreAccessors(
+                asset_state_store = _TriggerAssetStateStoreAccessors(
                     inlets=[Asset(name=name, uri=uri) for name, uri in workload.watched_assets.items()]
                 )
+                trigger_instance.asset_state_store = asset_state_store
             if workload.queued_at is not None:
                 # `queued_at` is captured by the supervisor process and consumed by the runner process.
                 # Both run on the same host, so their monotonic timestamps are comparable.
@@ -2008,6 +2026,7 @@ class TriggerRunner:
                 ),
                 "is_watcher": isinstance(trigger_instance, BaseEventTrigger),
                 "is_asset_watcher": workload.watched_assets is not None,
+                "asset_state_store": asset_state_store,
                 "name": trigger_name,
                 "events": 0,
             }
@@ -2165,6 +2184,15 @@ class TriggerRunner:
             self.to_release.extend(resp.to_release)
             if resp.events_persisted:
                 self._shared_streams.confirm_persisted(resp.events_persisted)
+            if resp.watched_assets:
+                self.update_watched_assets(resp.watched_assets)
+
+    def update_watched_assets(self, watched_assets: dict[int, dict[str, str]]) -> None:
+        """Point running watcher triggers' asset state stores at their assets now."""
+        for trigger_id, assets in watched_assets.items():
+            if (details := self.triggers.get(trigger_id)) and (store := details.get("asset_state_store")):
+                store.update_inlets([Asset(name=name, uri=uri) for name, uri in assets.items()])
+                self.log.info("Watched assets changed", trigger_id=trigger_id)
 
     async def asend(self, msg: messages.TriggerStateChanges) -> messages.TriggerStateSync | None:
         try:

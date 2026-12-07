@@ -1312,6 +1312,33 @@ def test_process_log_messages_leaves_trigger_id_to_the_trigger_log_factory(joble
     assert kwargs["watched_assets"] == {"my_asset": "s3://bucket/key"}
 
 
+def test_refresh_watched_assets_passes_on_changed_assets(supervisor_builder, mocker):
+    """A running watcher whose assets changed gets them on its lines and in the next state sync."""
+    supervisor = supervisor_builder()
+    send_msg = mocker.patch.object(TriggerRunnerSupervisor, "send_msg", autospec=True)
+    supervisor.running_triggers = {1, 2, 3}
+    supervisor.watched_assets = {1: {"asset_a": "s3://a"}, 2: {"asset_b": "s3://b"}, 4: {"asset_d": "s3://d"}}
+    fetch = mocker.patch.object(
+        Trigger,
+        "fetch_watched_assets",
+        autospec=True,
+        return_value={1: {"asset_a": "s3://a", "asset_late": "s3://late"}, 2: {"asset_b": "s3://b"}},
+    )
+
+    supervisor.refresh_watched_assets()
+
+    fetch.assert_called_once_with({1, 2})
+    assert supervisor.watched_assets[1] == {"asset_a": "s3://a", "asset_late": "s3://late"}
+    assert supervisor.changed_watched_assets == {1: {"asset_a": "s3://a", "asset_late": "s3://late"}}
+
+    log = MagicMock(spec=FilteringBoundLogger)
+    supervisor._handle_request(messages.TriggerStateChanges(), log=log, req_id=1)
+    assert send_msg.call_args.args[1].watched_assets == {1: {"asset_a": "s3://a", "asset_late": "s3://late"}}
+
+    supervisor._handle_request(messages.TriggerStateChanges(), log=log, req_id=2)
+    assert send_msg.call_args.args[1].watched_assets is None
+
+
 def test_run_trigger_workload_includes_watched_assets_field():
     """RunTrigger workload should accept and store watched_assets."""
     workload = RunTrigger(
@@ -1554,6 +1581,41 @@ async def test_create_triggers_asset_state_store_shared_by_several_assets(
     assert state_store.get("etag") == "etag-a"
 
     mock_supervisor_comms.send.reset_mock(side_effect=True)
+    state_store.set("etag", "etag-2")
+    assert mock_supervisor_comms.send.call_args_list == [
+        mock.call(SetAssetStateStoreByName(name="asset_a", key="etag", value="etag-2")),
+        mock.call(SetAssetStateStoreByName(name="asset_b", key="etag", value="etag-2")),
+    ]
+
+    runner.triggers[15]["task"].cancel()
+    await runner.cleanup_finished_triggers()
+
+
+@pytest.mark.asyncio
+@patch("airflow.jobs.triggerer_job_runner.TriggerRunner.get_trigger_by_classpath", autospec=True)
+async def test_update_watched_assets_updates_running_trigger_asset_state_store(
+    mock_get_classpath, session, mock_supervisor_comms, make_watcher_trigger
+):
+    injected_instances = []
+    mock_get_classpath.return_value = make_watcher_trigger(injected_instances)
+
+    runner = TriggerRunner()
+    runner.to_create.append(
+        workloads.RunTrigger.model_construct(
+            id=15,
+            ti=None,
+            classpath="fake.WatcherTrigger",
+            encrypted_kwargs="{}",
+            watched_assets={"asset_a": "s3://bucket/a"},
+        )
+    )
+    await runner.create_triggers()
+    state_store = injected_instances[0].asset_state_store
+    state_store.set("etag", "etag-1")
+
+    runner.update_watched_assets({15: {"asset_a": "s3://bucket/a", "asset_b": "s3://bucket/b"}, 99: {}})
+
+    mock_supervisor_comms.send.reset_mock()
     state_store.set("etag", "etag-2")
     assert mock_supervisor_comms.send.call_args_list == [
         mock.call(SetAssetStateStoreByName(name="asset_a", key="etag", value="etag-2")),

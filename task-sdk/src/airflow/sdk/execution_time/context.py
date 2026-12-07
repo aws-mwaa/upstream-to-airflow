@@ -1266,6 +1266,11 @@ class _TriggerAssetStateStoreAccessors(AssetStateStoreAccessors):
             )
         return super()._single_accessor()
 
+    def update_inlets(self, inlets: list) -> None:
+        """Replace the watched assets, for a running trigger whose assets changed."""
+        self._inlets = inlets
+        self._lookups = None
+
     def get(self, key: str, default: JsonValue = None) -> JsonValue:
         """Return the value from the first asset (by name) holding ``key``, or ``default`` if none does."""
         for accessor in self._build_sorted_accessors():

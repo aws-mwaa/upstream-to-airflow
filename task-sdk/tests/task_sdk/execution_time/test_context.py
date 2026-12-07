@@ -2908,6 +2908,20 @@ class TestTriggerAssetStateStoreAccessors:
             mock.call(DeleteAssetStateStoreByUri(uri="s3://other", key="etag")),
         ]
 
+    def test_update_inlets_replaces_the_assets(self, mock_supervisor_comms):
+        mock_supervisor_comms.send.return_value = OKResponse(ok=True)
+        store = _TriggerAssetStateStoreAccessors([self.A1])
+        store.set("etag", "etag-1")
+
+        store.update_inlets([self.A1, self.A2])
+        mock_supervisor_comms.send.reset_mock()
+        store.set("etag", "etag-2")
+
+        assert mock_supervisor_comms.send.call_args_list == [
+            mock.call(SetAssetStateStoreByName(name="asset_one", key="etag", value="etag-2")),
+            mock.call(SetAssetStateStoreByName(name="asset_two", key="etag", value="etag-2")),
+        ]
+
     def test_clear_raises_with_several_assets(self, mock_supervisor_comms):
         store = _TriggerAssetStateStoreAccessors([self.A1, AssetUriRef(uri="s3://other"), self.A2])
 
