@@ -59,6 +59,7 @@ from opentelemetry.trace import Status, StatusCode
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import BaseModel, Field, TypeAdapter
 from sqlalchemy import func, select
+from sqlalchemy.exc import DataError
 from structlog.contextvars import bind_contextvars as bind_log_contextvars
 
 from airflow._shared.module_loading import import_string
@@ -379,10 +380,13 @@ def format_trigger_error(exc: list[str] | None) -> str:
     """
     if not exc:
         return "The trigger exited without yielding an event"
-    error = str(redact(exc[-1].strip()))[:TRIGGER_ERROR_MAX_LENGTH]
-    # Escape what a text column refuses (NUL on Postgres, a lone surrogate in UTF-8), as repr() would, so
-    # writing the failure cannot raise out of the triggerer's loop.
-    return error.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
+    return _escape_unstorable(str(redact(exc[-1].strip()))[:TRIGGER_ERROR_MAX_LENGTH])
+
+
+def _escape_unstorable(text: str) -> str:
+    # Escape what a text column or msgpack refuses (NUL on Postgres, a lone surrogate in UTF-8), as repr()
+    # would, so sending or writing a failure cannot raise out of the triggerer's loop.
+    return text.replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 @attrs.define
@@ -1080,8 +1084,22 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         """Dispatch outbound events to the Trigger model which pushes them to the relevant task instances."""
         while self.events:
             entry = self.events.popleft()
-            # Tell the model to wake up its tasks
-            self.on_trigger_event(trigger_id=entry.trigger_id, event=entry.event)
+            try:
+                # Tell the model to wake up its tasks
+                self.on_trigger_event(trigger_id=entry.trigger_id, event=entry.event)
+            except DataError as e:
+                # The database refuses this data on every retry, so fail the trigger like any trigger
+                # failure. Errors that may pass on retry still raise.
+                log.exception(
+                    "Could not store a trigger event; failing the trigger", trigger_id=entry.trigger_id
+                )
+                cause = e.orig or e
+                self.on_trigger_failure(
+                    entry.trigger_id,
+                    [f"Could not store the trigger event: {type(cause).__name__}: {cause}\n"],
+                )
+                stats.incr("triggers.failed", tags=self._trigger_kind_tags(entry.trigger_id))
+                continue
             # Only reached when on_trigger_event returned, i.e. the event was
             # persisted; a raise above leaves the seq unconfirmed so the
             # bound shared-stream advance fails out and the broker redelivers.
@@ -1175,7 +1193,7 @@ class TriggerRunnerSupervisor(WatchedSubprocess):
         )
         Trigger.submit_failure(
             trigger_id=trigger_id,
-            exc=exc,
+            exc=[_escape_unstorable(line) for line in exc] if exc else exc,
             triggerer_id=self.job.id if self.job is not None else None,
             failure=failure,
         )
@@ -2108,7 +2126,11 @@ class TriggerRunner:
 
         while self.failed_triggers:
             trigger_id, exc = self.failed_triggers.popleft()
-            tb = format_exception(type(exc), exc, exc.__traceback__) if exc else None
+            tb = (
+                [_escape_unstorable(line) for line in format_exception(type(exc), exc, exc.__traceback__)]
+                if exc
+                else None
+            )
             failures_to_send.append((trigger_id, tb))
             if trigger_id not in self.triggers and trigger_id not in finished_to_send:
                 finished_to_send.append(trigger_id)
@@ -2155,7 +2177,7 @@ class TriggerRunner:
         # Tell the monitor that we've finished triggers so it can update things
         try:
             resp = await self.asend(msg)
-        except NotImplementedError:
+        except (NotImplementedError, UnicodeEncodeError):
             # A non-serializable trigger event was detected, remove it and fail associated trigger
             resp = await self.asend(self.sanitize_trigger_events(msg))
 

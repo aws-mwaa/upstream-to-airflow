@@ -57,7 +57,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import TypeAdapter
 from sqlalchemy import create_engine, delete, event, func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DataError, OperationalError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 from structlog.typing import FilteringBoundLogger
@@ -4331,6 +4331,34 @@ class TestTriggerRunner:
         assert len(first_call.events) == 3
         assert len(second_call.events) == 2
 
+    @pytest.mark.asyncio
+    async def test_sync_state_to_supervisor_fails_a_trigger_whose_event_msgpack_refuses(self):
+        trigger_runner = TriggerRunner()
+        trigger_runner.comms_decoder = AsyncMock(spec=TriggerCommsDecoder)
+        trigger_runner.events.append(TriggerEventEntry(1, TriggerEvent("ok"), None))
+        trigger_runner.events.append(TriggerEventEntry(2, TriggerEvent("bad \udcff"), None))
+
+        async def asend_side_effect(msg):
+            _RequestFrame(id=1, body=msg.model_dump()).as_bytes()
+            return messages.TriggerStateSync(to_create=[], to_cancel=set())
+
+        trigger_runner.comms_decoder.asend.side_effect = asend_side_effect
+
+        await trigger_runner.sync_state_to_supervisor(finished_ids=[])
+
+        sent = trigger_runner.comms_decoder.asend.call_args_list[-1].args[0]
+        assert [entry.trigger_id for entry in sent.events] == [1]
+        assert [trigger_id for trigger_id, _ in trigger_runner.failed_triggers] == [2]
+
+    def test_process_trigger_events_escapes_what_msgpack_or_postgres_refuses(self):
+        trigger_runner = TriggerRunner()
+        trigger_runner.failed_triggers.append((1, ValueError("bad \udcff \x00")))
+
+        msg = trigger_runner.process_trigger_events(finished_ids=[])
+
+        _RequestFrame(id=1, body=msg.model_dump()).as_bytes()
+        assert msg.failures[0][1][-1] == "ValueError: bad \\udcff \\x00\n"
+
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("testing_dag_bundle")
@@ -5839,7 +5867,10 @@ def test_handle_events_records_persist_confirmations(jobless_supervisor, event_c
     assert len(jobless_supervisor.events) == 0
 
 
-def test_handle_events_does_not_confirm_seq_when_persist_fails(jobless_supervisor):
+@pytest.mark.parametrize(
+    "error", [RuntimeError("db down"), OperationalError("UPDATE task_instance", {}, Exception("db down"))]
+)
+def test_handle_events_does_not_confirm_seq_when_persist_fails(jobless_supervisor, error):
     """A seq whose event failed to persist is never confirmed, so the broker advance fails out."""
     jobless_supervisor.events.append(TriggerEventEntry(1, TriggerEvent(True), 7))
 
@@ -5847,12 +5878,76 @@ def test_handle_events_does_not_confirm_seq_when_persist_fails(jobless_superviso
         TriggerRunnerSupervisor,
         "on_trigger_event",
         autospec=True,
-        side_effect=RuntimeError("db down"),
+        side_effect=error,
     ):
-        with pytest.raises(RuntimeError, match="db down"):
+        with pytest.raises(type(error), match="db down"):
             jobless_supervisor.handle_events()
 
     assert list(jobless_supervisor.persisted_event_seqs) == []
+
+
+def test_handle_events_fails_the_trigger_of_an_event_the_database_refuses(jobless_supervisor):
+    jobless_supervisor.events.append(TriggerEventEntry(1, TriggerEvent("bad"), 7))
+    jobless_supervisor.events.append(TriggerEventEntry(2, TriggerEvent("ok"), 8))
+    refused = DataError("UPDATE task_instance", {}, ValueError("cannot be converted to text"))
+
+    with (
+        mock.patch.object(
+            TriggerRunnerSupervisor, "on_trigger_event", autospec=True, side_effect=[refused, None]
+        ),
+        mock.patch.object(TriggerRunnerSupervisor, "on_trigger_failure", autospec=True) as mock_failure,
+    ):
+        jobless_supervisor.handle_events()
+
+    mock_failure.assert_called_once_with(
+        jobless_supervisor,
+        1,
+        ["Could not store the trigger event: ValueError: cannot be converted to text\n"],
+    )
+    assert list(jobless_supervisor.persisted_event_seqs) == [8]
+
+
+@pytest.fixture
+def deferred_task_trigger_id(session):
+    _, _, trigger_orm, task_instance = create_trigger_in_db(
+        session, TimeDeltaTrigger(datetime.timedelta(days=7))
+    )
+    task_instance.state = TaskInstanceState.DEFERRED
+    session.commit()
+    return trigger_orm.id
+
+
+def _failed_task_and_trigger_error(session, trigger_id):
+    session.expire_all()
+    task_instance = session.scalar(select(TaskInstance))
+    assert (task_instance.state, task_instance.next_method) == (TaskInstanceState.SCHEDULED, "__fail__")
+    return task_instance.next_kwargs["traceback"], session.get(Trigger, trigger_id).last_error
+
+
+@pytest.mark.backend("postgres")
+def test_handle_events_fails_the_task_of_an_event_postgres_refuses(
+    jobless_supervisor, session, deferred_task_trigger_id
+):
+    jobless_supervisor.events.append(
+        TriggerEventEntry(deferred_task_trigger_id, TriggerEvent("a\x00b"), None)
+    )
+
+    jobless_supervisor.handle_events()
+
+    traceback, last_error = _failed_task_and_trigger_error(session, deferred_task_trigger_id)
+    assert traceback[-1].startswith("Could not store the trigger event: UntranslatableCharacter:")
+    assert last_error == traceback[-1].strip()
+
+
+@pytest.mark.backend("postgres")
+def test_trigger_failure_with_nul_in_traceback_fails_the_task_on_postgres(
+    jobless_supervisor, session, deferred_task_trigger_id
+):
+    jobless_supervisor.on_trigger_failure(deferred_task_trigger_id, ["ValueError: a\x00b\n"])
+
+    traceback, last_error = _failed_task_and_trigger_error(session, deferred_task_trigger_id)
+    assert traceback == ["ValueError: a\\x00b\n"]
+    assert last_error == "ValueError: a\\x00b"
 
 
 @pytest.fixture

@@ -470,9 +470,15 @@ def structlog_processors(
                 # Surrogate characters in strings can't be encoded to UTF-8 JSON.
                 # Replace them and retry.
                 def _sanitize(v):
-                    return v.encode("utf-8", errors="replace").decode("utf-8") if isinstance(v, str) else v
+                    if isinstance(v, str):
+                        return v.encode("utf-8", errors="replace").decode("utf-8")
+                    if isinstance(v, dict):
+                        return {_sanitize(k): _sanitize(i) for k, i in v.items()}
+                    if isinstance(v, (list, tuple)):
+                        return [_sanitize(i) for i in v]
+                    return v
 
-                msg = {k: _sanitize(v) for k, v in msg.items()}
+                msg = _sanitize(msg)
                 return msgspec.json.encode(msg, enc_hook=_make_safe_enc_hook(default))
 
         json = structlog.processors.JSONRenderer(serializer=json_dumps)

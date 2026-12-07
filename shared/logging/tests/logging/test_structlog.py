@@ -363,6 +363,17 @@ def test_json_unicode_surrogate_in_value(structlog_config):
     assert "before" in written["text"]
 
 
+def test_json_unicode_surrogate_in_exception(structlog_config):
+    with structlog_config(json_output=True) as bio:
+        try:
+            raise ValueError("before \udce2 after")
+        except ValueError:
+            structlog.get_logger("my.logger").exception("Hello")
+
+    written = json.load(bio)
+    assert written["exception"][0]["exc_value"] == "before ? after"
+
+
 @pytest.mark.parametrize(
     ("get_logger"),
     [
