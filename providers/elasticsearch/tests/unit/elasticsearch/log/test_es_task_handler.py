@@ -773,6 +773,26 @@ class TestElasticsearchRemoteLogIO:
         mock_parse.assert_not_called()
         mock_write.assert_not_called()
 
+    def test_write_to_es_sends_every_chunk(self):
+        with patch(
+            "airflow.providers.elasticsearch.log.es_task_handler.helpers.bulk",
+            autospec=True,
+            return_value=(2, []),
+        ) as mock_bulk:
+            assert self.elasticsearch_io._write_to_es([{"event": "a"}, {"event": "b"}])
+
+        # Not raised at the first chunk with an error, so the chunks after it are still sent.
+        assert mock_bulk.call_args.kwargs["raise_on_error"] is False
+
+    def test_write_to_es_fails_on_a_rejected_line(self):
+        rejected = {"index": {"status": 400, "error": {"type": "document_parsing_exception"}}}
+        with patch(
+            "airflow.providers.elasticsearch.log.es_task_handler.helpers.bulk",
+            autospec=True,
+            return_value=(1, [rejected]),
+        ):
+            assert not self.elasticsearch_io._write_to_es([{"event": "a"}, {"event": "b"}])
+
     def test_raw_log_contains_log_id_and_offset(self, tmp_json_file, ti):
         raw_log = tmp_json_file.read_text()
         log_id = _render_log_id(self.elasticsearch_io.log_id_template, ti, ti.try_number)
