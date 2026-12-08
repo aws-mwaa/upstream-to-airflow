@@ -69,6 +69,8 @@ vi.mock("react-i18next", () => ({
             "common:slot": "Slots",
             "components:backfill.exceptionReason.alreadyExists": "Already exists",
             "components:backfill.exceptionReason.inFlight": "In flight",
+            "components:backfill.exceptionReason.invalidForBackfill":
+              "Bound task values not valid for a backfill run",
             "components:backfill.exceptionReason.unknown": "Unknown",
             "components:backfill.notCreatedReason": "Not Created Reason",
             "dagRun.partitionKey": "Partition Key",
@@ -389,8 +391,17 @@ describe("Backfills filters", () => {
             partition_key: null,
             sort_ordinal: 3,
           },
+          {
+            ...dagRuns[0],
+            backfill_id: 9,
+            exception_reason: "invalid for backfill",
+            id: 4,
+            logical_date: logicalDate,
+            partition_key: null,
+            sort_ordinal: 4,
+          },
         ],
-        total_entries: 3,
+        total_entries: 4,
       },
       error: undefined,
       isFetching: false,
@@ -408,8 +419,9 @@ describe("Backfills filters", () => {
     const dialog = await screen.findByRole("dialog");
 
     expect(within(dialog).getByRole("columnheader", { name: "Logical Date" })).toBeInTheDocument();
-    expect(within(dialog).getAllByText(logicalDate)).toHaveLength(3);
+    expect(within(dialog).getAllByText(logicalDate)).toHaveLength(4);
     expect(within(dialog).getByText("In flight")).toBeInTheDocument();
+    expect(within(dialog).getByText("Bound task values not valid for a backfill run")).toBeInTheDocument();
     expect(within(dialog).getByText("Unknown")).toBeInTheDocument();
     expect(within(dialog).getByText(reason)).toBeInTheDocument();
     expectGetBackfillQuery(9);

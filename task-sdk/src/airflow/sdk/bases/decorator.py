@@ -50,11 +50,13 @@ from airflow.sdk.definitions._internal.loop import LoopTaskGroup, check_dag_resu
 from airflow.sdk.definitions._internal.types import NOTSET
 from airflow.sdk.definitions.asset import Asset
 from airflow.sdk.definitions.context import KNOWN_CONTEXT_KEYS
+from airflow.sdk.definitions.lookup import LOOKUP_FIELDS, RunTypeLookup, take_lookups, validate_lookup_fields
 from airflow.sdk.definitions.mappedoperator import (
     MappedOperator,
     ensure_xcomarg_return_value,
     prevent_duplicates,
 )
+from airflow.sdk.definitions.param import DagParam
 from airflow.sdk.definitions.xcom_arg import XComArg
 
 if TYPE_CHECKING:
@@ -552,9 +554,12 @@ class _TaskDecorator(ExpandableFactory, Generic[FParams, FReturn, OperatorSubcla
         if "self" in self.function_signature.parameters:
             raise TypeError(f"@{self.decorator_name} does not support methods")
         self.kwargs.setdefault("task_id", self.function.__name__)
+        validate_lookup_fields(self.kwargs, self.kwargs["task_id"])
         for arg_name, expected_type in BASEOPERATOR_ARGS_EXPECTED_TYPES.items():
             if arg_name in self.kwargs:
                 value = self.kwargs[arg_name]
+                if arg_name in LOOKUP_FIELDS and isinstance(value, (DagParam, RunTypeLookup)):
+                    continue
                 if value is not None and not isinstance(value, expected_type):
                     raise TypeError(
                         f"Expected {arg_name!r} to be {expected_type}, got {type(value).__name__}: {value!r}"
@@ -686,6 +691,7 @@ class _TaskDecorator(ExpandableFactory, Generic[FParams, FReturn, OperatorSubcla
         end_date = timezone.convert_to_utc(partial_kwargs.pop("end_date", None))
         if partial_kwargs.get("pool") is None:
             partial_kwargs["pool"] = DEFAULT_POOL_NAME
+        scheduling_lookups = take_lookups(partial_kwargs, task_id)
         if "pool_slots" in partial_kwargs:
             if partial_kwargs["pool_slots"] < 1:
                 dag_str = ""
@@ -718,6 +724,7 @@ class _TaskDecorator(ExpandableFactory, Generic[FParams, FReturn, OperatorSubcla
             operator_class=self.operator_class,
             expand_input=EXPAND_INPUT_EMPTY,  # Don't use this; mapped values go to op_kwargs_expand_input.
             partial_kwargs=partial_kwargs,
+            scheduling_lookups=scheduling_lookups,
             task_id=task_id,
             params=partial_params,
             operator_extra_links=self.operator_class.operator_extra_links,

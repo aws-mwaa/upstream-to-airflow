@@ -20,7 +20,11 @@ import "@testing-library/jest-dom/vitest";
 import { render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { TaskInstanceHistoryResponse, TaskInstanceResponse } from "openapi/requests/types.gen";
+import type {
+  TaskInstanceHistoryResponse,
+  TaskInstanceResponse,
+  TaskResponse,
+} from "openapi/requests/types.gen";
 
 import i18n from "src/i18n/config";
 import { Wrapper } from "src/utils/Wrapper";
@@ -39,6 +43,7 @@ vi.mock("src/hooks/useShowTeam", () => ({ useShowTeam: () => false }));
 
 const mockTaskInstance = vi.fn<() => TaskInstanceResponse | undefined>();
 const mockTryInstance = vi.fn<() => TaskInstanceHistoryResponse | undefined>();
+const mockTask = vi.fn<() => TaskResponse | undefined>();
 
 vi.mock("openapi/queries", async () => {
   const actual = await vi.importActual("openapi/queries");
@@ -47,6 +52,7 @@ vi.mock("openapi/queries", async () => {
     ...actual,
     useTaskInstanceServiceGetMappedTaskInstance: () => ({ data: mockTaskInstance() }),
     useTaskInstanceServiceGetTaskInstanceTryDetails: () => ({ data: mockTryInstance() }),
+    useTaskServiceGetTask: () => ({ data: mockTask() }),
   };
 });
 
@@ -174,5 +180,93 @@ describe("Details loop context", () => {
 
     expect(within(iterationRow).getByText("2")).toBeInTheDocument();
     expect(screen.getByText(i18n.t("common:mapIndex"))).toBeInTheDocument();
+  });
+});
+
+describe("Details bound fields", () => {
+  beforeEach(() => {
+    i18n.addResourceBundle("en", "common", commonLocale, true, true);
+  });
+
+  it("shows the task instance's value with the binding that set it", () => {
+    mockTask.mockReturnValue({
+      bindings: [
+        {
+          allowed_values: ["wh_small", "wh_large"],
+          field: "pool",
+          param: "warehouse_pool",
+          source: "param",
+        },
+        { field: "queue", source: "cluster_policy" },
+      ],
+    } as unknown as TaskResponse);
+    renderDetails(buildTaskInstance({ pool: "wh_large", pool_slots: 1, queue: "gpu" }));
+
+    const poolRow = screen.getByRole("row", {
+      name: new RegExp(`^${i18n.t("common:taskInstance.pool")} wh_large`, "u"),
+    });
+
+    expect(within(poolRow).getByText("wh_large")).toBeInTheDocument();
+    expect(within(poolRow).getByText('dag.param("warehouse_pool"): wh_small, wh_large')).toBeInTheDocument();
+
+    const queueRow = screen.getByRole("row", {
+      name: new RegExp(`^${i18n.t("common:taskInstance.queue")} gpu`, "u"),
+    });
+
+    expect(within(queueRow).getByText(i18n.t("common:task.fixedByClusterPolicy"))).toBeInTheDocument();
+  });
+
+  const boundTask = {
+    bindings: [
+      {
+        allowed_values: ["wh_small", "wh_large"],
+        field: "pool",
+        param: "warehouse_pool",
+        source: "param",
+      },
+      { field: "queue", source: "cluster_policy" },
+    ],
+  } as unknown as TaskResponse;
+  const boundFields: TaskInstanceResponse["bound_fields"] = [
+    { field: "pool", param: "warehouse_pool", resolved_value: "wh_large", source: "param" },
+    { field: "pool_slots", param: null, resolved_value: 1, source: "changed" },
+    { field: "queue", param: null, resolved_value: "gpu", source: "cluster_policy" },
+  ];
+
+  it("notes where each bound value of the live task instance came from", () => {
+    mockTask.mockReturnValue(boundTask);
+    renderDetails(
+      buildTaskInstance({ bound_fields: boundFields, pool: "wh_large", pool_slots: 4, queue: "gpu" }),
+    );
+
+    const poolRow = screen.getByRole("row", {
+      name: new RegExp(`^${i18n.t("common:taskInstance.pool")} wh_large`, "u"),
+    });
+
+    expect(
+      within(poolRow).getByText(i18n.t("common:task.boundFieldSource.param", { param: "warehouse_pool" })),
+    ).toBeInTheDocument();
+
+    const slotsRow = screen.getByRole("row", {
+      name: new RegExp(`^${i18n.t("common:taskInstance.poolSlots")} 4`, "u"),
+    });
+
+    expect(within(slotsRow).getByText(i18n.t("common:task.boundFieldSource.changed"))).toBeInTheDocument();
+
+    const queueRow = screen.getByRole("row", {
+      name: new RegExp(`^${i18n.t("common:taskInstance.queue")} gpu`, "u"),
+    });
+
+    // The binding already says so, so the note is not repeated.
+    expect(within(queueRow).getAllByText(i18n.t("common:task.fixedByClusterPolicy"))).toHaveLength(1);
+  });
+
+  it("leaves out the notes for an earlier try", () => {
+    mockTask.mockReturnValue(boundTask);
+    renderDetails(buildTaskInstance({ bound_fields: boundFields, pool: "wh_large" }), { try_number: 2 });
+
+    expect(
+      screen.queryByText(i18n.t("common:task.boundFieldSource.param", { param: "warehouse_pool" })),
+    ).not.toBeInTheDocument();
   });
 });

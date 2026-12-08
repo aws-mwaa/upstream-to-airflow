@@ -69,6 +69,7 @@ from airflow.sdk.definitions.asset import (
 )
 from airflow.sdk.definitions.deadline import DeadlineAlert
 from airflow.sdk.definitions.external_clear import DeclaresExternalClearTarget  # noqa: SDK001
+from airflow.sdk.definitions.lookup import RunTypeLookup, has_run_type_lookup  # noqa: SDK001
 from airflow.sdk.definitions.mappedoperator import MappedOperator
 from airflow.sdk.definitions.operator_resources import Resources
 from airflow.sdk.definitions.param import Param, ParamsDict
@@ -91,6 +92,7 @@ from airflow.serialization.definitions.assets import (
 from airflow.serialization.definitions.baseoperator import SerializedBaseOperator
 from airflow.serialization.definitions.dag import SerializedDAG
 from airflow.serialization.definitions.deadline import SerializedDeadlineAlert
+from airflow.serialization.definitions.lookup import LOOKUP_FIELDS, decode_lookup
 from airflow.serialization.definitions.node import DAGNode
 from airflow.serialization.definitions.operatorlink import XComOperatorLink
 from airflow.serialization.definitions.param import SerializedParam, SerializedParamsDict
@@ -468,6 +470,11 @@ class BaseSerialization:
         for key in keys_to_serialize:
             # None is ignored in serialized form and is added back in deserialization.
             value = getattr(object_to_serialize, key, None)
+            if key == "default_args" and isinstance(object_to_serialize, DAG):
+                value = {
+                    **object_to_serialize.default_args,
+                    **object_to_serialize.get_plain_scheduling_default_args(),
+                }
             if cls._is_excluded(value, key, object_to_serialize):
                 continue
 
@@ -639,6 +646,12 @@ class BaseSerialization:
         elif isinstance(var, MappedArgument):
             data = {"input": encode_expand_input(var._input), "key": var._key}
             return cls._encode(data, type_=DAT.MAPPED_ARGUMENT)
+        elif isinstance(var, RunTypeLookup):
+            # The four scheduling fields and Dag default_args hold plain values by the time they get here.
+            raise ValueError(
+                f"{var!r} is used outside a task's pool, pool_slots, priority_weight or queue, the only "
+                "fields by_run_type() sets; replace it with a plain value"
+            )
         else:
             return cls.default_serialization(strict, var)
 
@@ -1096,6 +1109,13 @@ class OperatorSerialization(DAGNode, BaseSerialization):
         if op.start_trigger_args:
             serialize_op["start_trigger_args"] = _encode_start_trigger_args(op.start_trigger_args)
 
+        if scheduling_lookups := getattr(op, "scheduling_lookups", None):
+            serialize_op["scheduling_lookups"] = {
+                field: lookup.serialize() for field, lookup in scheduling_lookups.items()
+            }
+        if policy_fixed_fields := getattr(op, "policy_fixed_fields", None):
+            serialize_op["policy_fixed_fields"] = sorted(policy_fixed_fields)
+
         if op.operator_extra_links:
             serialize_op["_operator_extra_links"] = cls._serialize_operator_extra_links(
                 op.operator_extra_links.__get__(op)
@@ -1117,6 +1137,11 @@ class OperatorSerialization(DAGNode, BaseSerialization):
                         )
                     )
                 value = getattr(op, template_field, None)
+                if has_run_type_lookup(value):
+                    raise ValueError(
+                        f"Task {op.task_id!r} passes by_run_type() in {template_field!r}, but it only sets "
+                        "pool, pool_slots, priority_weight or queue; replace it with a plain value"
+                    )
                 if not cls._is_excluded(value, template_field, op):
                     serialize_op[template_field] = serialize_template_field(value, template_field)
 
@@ -1207,9 +1232,15 @@ class OperatorSerialization(DAGNode, BaseSerialization):
                     raise RuntimeError("_is_sensor=False should never have been serialized!")
                 object.__setattr__(op, "deps", op.deps | {ReadyToRescheduleDep()})
                 continue
-            elif k in ("is_stub", "_arg_bindings", "_external_clear_target"):
-                # All are restored unconditionally below: is_stub must fail closed rather than go
-                # through generic decoding, and the others are plain JSON, not {__type, __var}.
+            elif k in (
+                "is_stub",
+                "_arg_bindings",
+                "_external_clear_target",
+                "scheduling_lookups",
+                "policy_fixed_fields",
+            ):
+                # Restored below: is_stub must fail closed rather than go through generic decoding,
+                # and the others are plain JSON, not {__type, __var}.
                 continue
             elif (
                 k in cls._decorated_fields
@@ -1274,6 +1305,22 @@ class OperatorSerialization(DAGNode, BaseSerialization):
         setattr(op, "is_stub", encoded_op.get("is_stub") is True)
         setattr(op, "_arg_bindings", encoded_op.get("_arg_bindings"))
         setattr(op, "_external_clear_target", encoded_op.get("_external_clear_target"))
+        if encoded_lookups := encoded_op.get("scheduling_lookups"):
+            setattr(
+                op,
+                "scheduling_lookups",
+                {
+                    field: decode_lookup(encoded)
+                    for field, encoded in encoded_lookups.items()
+                    if field in LOOKUP_FIELDS
+                },
+            )
+        if policy_fixed_fields := encoded_op.get("policy_fixed_fields"):
+            setattr(
+                op,
+                "policy_fixed_fields",
+                tuple(field for field in policy_fixed_fields if field in LOOKUP_FIELDS),
+            )
 
         start_trigger_args = None
         encoded_start_trigger_args = encoded_op.get("start_trigger_args", None)

@@ -1155,6 +1155,19 @@ def check_xcom_backend_supports_loops(dag) -> None:
     raise build_loop_error(XCom, f"Dag {dag.dag_id!r}")
 
 
+def _apply_bound_values(task: BaseOperator | MappedOperator, ti: TaskInstance) -> None:
+    """
+    Give a bound queue the task instance's queue and drop the bindings from the task.
+
+    Parsing gives a bound field the param's default or ``by_run_type()``'s default, whatever the
+    run's conf or run type. The task instance carries no pool, pool_slots or declared
+    priority_weight, so a bound pool, pool_slots and priority_weight keep that value on the worker.
+    """
+    if "queue" in task.scheduling_lookups and ti.queue is not None:
+        task.queue = ti.queue
+    task.scheduling_lookups = {}
+
+
 @detail_span("parse")
 def parse(what: StartupDetails, log: Logger) -> RuntimeTaskInstance:
     # TODO: Task-SDK:
@@ -1212,6 +1225,7 @@ def parse(what: StartupDetails, log: Logger) -> RuntimeTaskInstance:
         )
 
     check_xcom_backend_supports_loops(dag)
+    _apply_bound_values(task, what.ti)
 
     # Register operator-declared XCom model classes (e.g. ``output_type``) for
     # the whole DAG so this task can deserialize structured output produced by
@@ -1619,10 +1633,11 @@ def _defer_task(
     queue: str | None = None
     # Only inherit the deferring task's queue when triggerer.queues_enabled conf is True
     # and the trigger doesn't already manage its own queue (e.g. BaseEventTrigger, CallbackTrigger).
+    # ti.queue, not ti.task.queue: a cluster policy may have moved the task off its Dag file's queue.
     if conf.getboolean("triggerer", "queues_enabled", fallback=False) and getattr(
         defer.trigger, "trigger_queue_inherited_from_task", True
     ):
-        queue = ti.task.queue
+        queue = ti.queue
 
     from airflow.sdk.serde import serialize as serde_serialize
 

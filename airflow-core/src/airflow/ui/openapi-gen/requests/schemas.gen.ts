@@ -9225,6 +9225,79 @@ export const $StructuredLogMessage = {
     description: 'An individual log message.'
 } as const;
 
+export const $TaskBindingResponse = {
+    properties: {
+        field: {
+            type: 'string',
+            title: 'Field'
+        },
+        source: {
+            type: 'string',
+            enum: ['param', 'run_type', 'cluster_policy'],
+            title: 'Source'
+        },
+        param: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Param'
+        },
+        run_types: {
+            anyOf: [
+                {
+                    additionalProperties: true,
+                    type: 'object'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Run Types'
+        },
+        allowed_values: {
+            items: {},
+            type: 'array',
+            title: 'Allowed Values'
+        },
+        minimum: {
+            anyOf: [
+                {
+                    type: 'integer'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Minimum',
+            description: 'Set for an integer param bounded by a range.'
+        },
+        maximum: {
+            anyOf: [
+                {
+                    type: 'integer'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Maximum',
+            description: 'Set for an integer param bounded by a range.'
+        }
+    },
+    type: 'object',
+    required: ['field', 'source'],
+    title: 'TaskBindingResponse',
+    description: `A task field whose value each run chooses, with \`\`dag.param()\`\` or \`\`by_run_type()\`\` (AIP-117).
+
+\`\`source\`\` is \`\`cluster_policy\`\` for a bound field that a cluster policy assigned while the Dag was
+parsed: the field then holds that literal for every run.`
+} as const;
+
 export const $TaskCollectionResponse = {
     properties: {
         tasks: {
@@ -9303,6 +9376,59 @@ export const $TaskInletAssetReference = {
     required: ['dag_id', 'task_id', 'created_at', 'updated_at'],
     title: 'TaskInletAssetReference',
     description: 'Task inlet reference serializer for assets.'
+} as const;
+
+export const $TaskInstanceBoundFieldResponse = {
+    properties: {
+        field: {
+            type: 'string',
+            enum: ['pool', 'pool_slots', 'priority_weight', 'queue'],
+            title: 'Field'
+        },
+        source: {
+            type: 'string',
+            enum: ['param', 'run_type', 'fallback', 'cluster_policy', 'changed'],
+            title: 'Source'
+        },
+        param: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Param',
+            description: 'The Dag param of a ``dag.param()`` binding, else null.'
+        },
+        resolved_value: {
+            anyOf: [
+                {
+                    type: 'string'
+                },
+                {
+                    type: 'integer'
+                }
+            ],
+            title: 'Resolved Value',
+            description: "What the binding gives the field now; for ``priority_weight``, the weight after the task's weight rule, which is what the task instance stores."
+        }
+    },
+    type: 'object',
+    required: ['field', 'source', 'resolved_value'],
+    title: 'TaskInstanceBoundFieldResponse',
+    description: `Where a task instance's value of a bound field came from (AIP-117).
+
+Worked out when an endpoint that returns a single task instance reads it. The binding is resolved
+against the run's conf and run type and the task instance's Dag version, and compared with the
+stored value. \`\`source\`\` is \`\`param\`\` or \`\`run_type\`\` when the stored value is
+what the binding gives the run (a \`\`by_run_type()\`\` default counts as \`\`run_type\`\`, a param default
+as \`\`param\`\`), \`\`fallback\`\` when the run's conf value for the param is outside the bound of the task
+instance's Dag version so its default applies, \`\`cluster_policy\`\` when a cluster policy replaced
+the binding with a literal, and \`\`changed\`\` when the stored value differs from what the binding
+gives: \`\`task_instance_mutation_hook\`\` changed it, or it was written under an earlier Dag version,
+which cannot be told apart.`
 } as const;
 
 export const $TaskInstanceCollectionResponse = {
@@ -10016,6 +10142,21 @@ export const $TaskInstanceResponse = {
             ],
             title: 'Retry At',
             description: 'When a task instance waiting to be retried becomes due. Only set in the up_for_retry state.'
+        },
+        bound_fields: {
+            anyOf: [
+                {
+                    items: {
+                        '$ref': '#/components/schemas/TaskInstanceBoundFieldResponse'
+                    },
+                    type: 'array'
+                },
+                {
+                    type: 'null'
+                }
+            ],
+            title: 'Bound Fields',
+            description: "Where the value of each field the task binds with dag.param() or by_run_type(), or whose binding a cluster policy replaced, came from. Computed only by the two endpoints that get a single task instance: by task id, and by task id and map index. There it is a list, empty for a task without bindings or when the task instance's Dag version cannot be loaded. Null, or left out by an endpoint that drops null fields, in list, batch, clear and patch responses, and in responses of other endpoints that embed a task instance: they do not compute it."
         }
     },
     type: 'object',
@@ -10755,6 +10896,14 @@ export const $TaskResponse = {
                 }
             ],
             title: 'Is Mapped'
+        },
+        bindings: {
+            items: {
+                '$ref': '#/components/schemas/TaskBindingResponse'
+            },
+            type: 'array',
+            title: 'Bindings',
+            description: 'The fields whose value a run chooses, and those a cluster policy fixed instead.'
         },
         extra_links: {
             items: {

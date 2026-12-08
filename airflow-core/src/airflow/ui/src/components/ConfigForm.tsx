@@ -38,6 +38,7 @@ type ConfigFormProps<T extends FieldValues = FieldValues> = {
     date?: unknown;
   };
   readonly initialParamsDict: { paramsDict: ParamsSpec };
+  readonly paramNotes?: Record<string, Array<string>>;
   readonly setErrors: Dispatch<
     SetStateAction<{
       conf?: string;
@@ -52,6 +53,7 @@ const ConfigForm = <T extends FieldValues = FieldValues>({
   control,
   errors,
   initialParamsDict,
+  paramNotes,
   setErrors,
   setFormError,
 }: ConfigFormProps<T>) => {
@@ -88,6 +90,7 @@ const ConfigForm = <T extends FieldValues = FieldValues>({
       <FlexibleForm
         flexibleFormDefaultSection={flexibleFormDefaultSection}
         initialParamsDict={initialParamsDict}
+        paramNotes={paramNotes}
         setError={setFormError}
       />
       <Stack gap={4}>

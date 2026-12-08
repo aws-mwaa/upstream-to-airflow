@@ -63,6 +63,7 @@ from airflow.sdk import (
     BaseOperatorLink,
     Connection,
     ExternalClearTarget,
+    Param,
     dag as dag_decorator,
     get_current_context,
     task as task_decorator,
@@ -314,6 +315,8 @@ def test_parse_dag_bag(mock_dagbag, mock_check_xcom_backend, test_dags_dir: Path
     # give the mock an iterable tasks list and an empty declaration so the walk
     # is a no-op for this BundleDagBag-construction test.
     mock_task.deserialization_allowed_class_fields = ()
+    # Set in BaseOperator.__init__, so the spec does not have it.
+    mock_task.scheduling_lookups = {}
 
     mock_bag_instance.dags = {"super_basic": mock_dag}
     mock_dag.task_dict = {"a": mock_task}
@@ -954,6 +957,120 @@ def test_parse_module_in_bundle_root(tmp_path: Path, make_ti_context):
     assert ti.task.dag.dag_id == "dag_name"
 
 
+BOUND_DAG_FILE = textwrap.dedent(
+    """
+    from airflow.sdk import DAG, BaseOperator, Param, by_run_type
+
+
+    class FanOperator(BaseOperator):
+        def __init__(self, x, **kwargs):
+            super().__init__(**kwargs)
+            self.x = x
+
+
+    with DAG(
+        "bound_dag",
+        schedule=None,
+        params={
+            "q": Param("cpu_q", enum=["cpu_q", "gpu_q"]),
+            "p": Param("small_pool", enum=["small_pool", "big_pool"]),
+            "w": Param(3, type="integer", minimum=1, maximum=10),
+        },
+    ) as dag:
+        bound = {
+            "queue": dag.param("q"),
+            "pool": dag.param("p"),
+            "pool_slots": by_run_type(manual=4, default=2),
+            "priority_weight": dag.param("w"),
+        }
+        BaseOperator(task_id="bound", **bound)
+        BaseOperator(task_id="unbound", queue="file_q", pool="file_pool")
+        BaseOperator(task_id="impersonated", **bound, run_as_user="aip117_other_user")
+        FanOperator.partial(task_id="mapped", **bound).expand(x=[1, 2])
+    """
+)
+
+
+@contextlib.contextmanager
+def _bound_dag_bundle(tmp_path: Path):
+    tmp_path.joinpath("bound_dag.py").write_text(BOUND_DAG_FILE)
+    bundle = {
+        "name": "my-bundle",
+        "classpath": "airflow.dag_processing.bundles.local.LocalDagBundle",
+        "kwargs": {"path": str(tmp_path), "refresh_interval": 1},
+    }
+    with patch.dict(os.environ, {"AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST": json.dumps([bundle])}):
+        yield
+
+
+# The run's values as the scheduler stored them: the worker reads only the queue, and
+# TaskInstance drops the other keys because the Execution API does not carry them.
+BOUND_RUN_TI_FIELDS = {"queue": "gpu_q", "pool": "big_pool", "pool_slots": 4, "priority_weight": 7}
+BOUND_RUN_CONF = {"q": "gpu_q", "p": "big_pool", "w": 7}
+
+
+def _make_bound_startup_details(make_ti_context, task_id: str, **ti_fields) -> StartupDetails:
+    return StartupDetails(
+        ti=TaskInstance(
+            id=uuid7(),
+            task_id=task_id,
+            dag_id="bound_dag",
+            run_id="c",
+            try_number=1,
+            dag_version_id=uuid7(),
+            **ti_fields,
+        ),
+        dag_rel_path="bound_dag.py",
+        bundle_info=BundleInfo(name="my-bundle", version=None),
+        ti_context=make_ti_context(conf=BOUND_RUN_CONF),
+        start_date=timezone.utcnow(),
+        sentry_integration="",
+    )
+
+
+def _get_scheduling_values(task) -> tuple:
+    return task.queue, task.pool, task.pool_slots, task.priority_weight
+
+
+@pytest.mark.parametrize(
+    ("task_id", "ti_fields", "expected"),
+    [
+        pytest.param("bound", BOUND_RUN_TI_FIELDS, ("gpu_q", "small_pool", 2, 3), id="bound"),
+        pytest.param(
+            "mapped", {**BOUND_RUN_TI_FIELDS, "map_index": 1}, ("gpu_q", "small_pool", 2, 3), id="mapped"
+        ),
+        pytest.param("unbound", BOUND_RUN_TI_FIELDS, ("file_q", "file_pool", 1, 1), id="unbound"),
+    ],
+)
+def test_parse_gives_only_a_bound_queue_the_ti_value(
+    tmp_path: Path, make_ti_context, task_id, ti_fields, expected
+):
+    what = _make_bound_startup_details(make_ti_context, task_id, **ti_fields)
+    with _bound_dag_bundle(tmp_path):
+        task = parse(what, structlog.get_logger()).task
+
+    assert _get_scheduling_values(task) == expected
+    assert task.scheduling_lookups == {}
+
+
+@patch("os.execvp", autospec=True)
+@patch("os.set_inheritable", autospec=True)
+def test_reexecuted_process_gives_only_a_bound_queue_the_ti_value(
+    _mock_set_inheritable, _mock_execvp, tmp_path: Path, make_ti_context, mock_supervisor_comms
+):
+    what = _make_bound_startup_details(make_ti_context, "impersonated", **BOUND_RUN_TI_FIELDS)
+    with _bound_dag_bundle(tmp_path), patch.dict(os.environ):
+        assert startup(what) == (None, None, None)
+        ti, _, _ = startup(get_startup_details())
+
+    assert _get_scheduling_values(ti.task) == ("gpu_q", "small_pool", 2, 3)
+    assert ti.task.scheduling_lookups == {}
+
+
+def test_parse_runs_in_its_detail_span():
+    assert hasattr(parse, "__wrapped__")
+
+
 @pytest.mark.parametrize(
     ("use_startup", "expected_dag_id", "expected_task_id"),
     [
@@ -1239,6 +1356,7 @@ def test_run_deferred_basic(time_machine, create_runtime_ti, mock_supervisor_com
 
         # Run the task
         ti = create_runtime_ti(dag_id="basic_deferred_run", task=task)
+        ti.queue = task_queue
         run(ti, context=ti.get_template_context(), log=mock.MagicMock())
 
         assert ti.state == TaskInstanceState.DEFERRED
@@ -1275,12 +1393,13 @@ class FakeEventTrigger(BaseEventTrigger):
 def test_defer_task_queue_assignment(
     create_runtime_ti, mock_trigger: BaseTrigger, expected_trigger_queue: str | None
 ) -> None:
-    """Ensure `_defer_task` will only pass along origin task queue information to the trigger message when expected."""
+    """Ensure `_defer_task` will only pass along the task instance's queue to the trigger message when expected."""
     from airflow.providers.standard.operators.empty import EmptyOperator
 
-    mock_task_queue = "task_q_test"
-    task = EmptyOperator(task_id="empty_trig_queue_test", queue=mock_task_queue)
+    task = EmptyOperator(task_id="empty_trig_queue_test", queue="dag_file_q")
     runtime_ti = create_runtime_ti(dag_id="deferred_run", task=task)
+    # A cluster policy can move the task instance off the queue its Dag file sets.
+    runtime_ti.queue = "task_q_test"
     actual_msg, actual_state = _defer_task(
         defer=TaskDeferred(trigger=mock_trigger, method_name="foo"), ti=runtime_ti, log=mock.MagicMock()
     )
@@ -1288,8 +1407,27 @@ def test_defer_task_queue_assignment(
     assert actual_state == TaskInstanceState.DEFERRED
     actual_queue = actual_msg.queue
     assert actual_queue == expected_trigger_queue, (
-        f"Expected DeferTask's queue value to be {mock_task_queue}, but got {actual_queue}"
+        f"Expected DeferTask's queue value to be {expected_trigger_queue}, but got {actual_queue}"
     )
+
+
+@conf_vars({("triggerer", "queues_enabled"): "True"})
+def test_defer_task_registers_trigger_with_ti_queue_for_bound_queue(create_runtime_ti):
+    from airflow.providers.standard.operators.empty import EmptyOperator
+
+    with DAG("bound_queue", schedule=None, params={"q": Param("cpu_q", enum=["cpu_q", "gpu_q"])}) as dag:
+        task = EmptyOperator(task_id="t", queue=dag.param("q"))
+    runtime_ti = create_runtime_ti(task=task)
+    runtime_ti.queue = "gpu_q"
+
+    msg, _ = _defer_task(
+        defer=TaskDeferred(trigger=SuccessTrigger(kwargs={}), method_name="foo"),
+        ti=runtime_ti,
+        log=structlog.get_logger(),
+    )
+
+    assert runtime_ti.task.queue == "cpu_q"
+    assert msg.queue == "gpu_q"
 
 
 @pytest.mark.parametrize(

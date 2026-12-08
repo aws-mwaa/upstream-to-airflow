@@ -65,6 +65,7 @@ if TYPE_CHECKING:
         OperatorExpandArgument,
         OperatorExpandKwargsArgument,
     )
+    from airflow.sdk.definitions.lookup import ParamLookup, RunTypeLookup
     from airflow.sdk.definitions.operator_resources import Resources
     from airflow.sdk.definitions.param import ParamsDict
     from airflow.sdk.definitions.retry_policy import RetryPolicy
@@ -113,6 +114,30 @@ def _is_container(obj: Any) -> bool:
         # Unwrap Proxy before checking __iter__ to evaluate the proxied object
         obj = obj.__wrapped__
     return hasattr(obj, "__iter__") and not isinstance(obj, str)
+
+
+def _note_policy_write(task: MappedOperator, field: str) -> None:
+    from airflow.sdk.definitions.lookup import note_policy_write
+
+    note_policy_write(task, field)
+
+
+def _reject_bound_expand_values(op_name: str, value: Any) -> None:
+    """Reject ``dag.param()`` or ``by_run_type()`` in the values ``.expand()`` gives a scheduling field."""
+    from airflow.sdk.definitions.lookup import LOOKUP_FIELDS, RunTypeLookup
+    from airflow.sdk.definitions.param import DagParam
+
+    rows = [value] if isinstance(value, Mapping) else value if isinstance(value, Sequence) else []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        for field in LOOKUP_FIELDS.keys() & row.keys():
+            values = row[field] if isinstance(row[field], (list, tuple)) else [row[field]]
+            if any(isinstance(v, (DagParam, RunTypeLookup)) for v in values):
+                raise ValueError(
+                    f"{op_name} cannot map {field!r} over dag.param() or by_run_type(); pass the binding "
+                    f"to .partial({field}=...) so that every mapped task instance gets the run's value"
+                )
 
 
 def ensure_xcomarg_return_value(arg: Any) -> None:
@@ -176,6 +201,7 @@ class OperatorPartial:
     operator_class: type[BaseOperator]
     kwargs: dict[str, Any]
     params: ParamsDict | dict
+    scheduling_lookups: dict[str, ParamLookup | RunTypeLookup] = attrs.field(factory=dict)
 
     _expand_called: bool = False  # Set when expand() is called to ease user debugging.
 
@@ -198,6 +224,8 @@ class OperatorPartial:
         if not mapped_kwargs:
             raise TypeError("no arguments to expand against")
         validate_mapping_kwargs(self.operator_class, "expand", mapped_kwargs)
+        # Before the duplicate check, so that a binding gets the message that says where to put it.
+        _reject_bound_expand_values(self.operator_class.__name__, mapped_kwargs)
         prevent_duplicates(self.kwargs, mapped_kwargs, fail_reason="unmappable or already specified")
         # Since the input is already checked at parse time, we can set strict
         # to False to skip the checks on execution.
@@ -220,6 +248,7 @@ class OperatorPartial:
 
         self._expand_called = True
         ensure_xcomarg_return_value(expand_input.value)
+        _reject_bound_expand_values(self.operator_class.__name__, expand_input.value)
 
         partial_kwargs = self.kwargs.copy()
         task_id = partial_kwargs.pop("task_id")
@@ -247,6 +276,7 @@ class OperatorPartial:
             operator_class=self.operator_class,
             expand_input=expand_input,
             partial_kwargs=partial_kwargs,
+            scheduling_lookups=self.scheduling_lookups,
             task_id=task_id,
             params=self.params,
             operator_extra_links=self.operator_class.operator_extra_links,
@@ -323,6 +353,11 @@ class MappedOperator(AbstractOperator):
     start_from_trigger: bool
     _needs_expansion: bool = True
     returns_dag_result: bool = False
+    # ``dag.param()`` or ``by_run_type()`` given for pool, pool_slots, priority_weight or queue;
+    # partial_kwargs holds their parse-time values.
+    scheduling_lookups: dict[str, ParamLookup | RunTypeLookup] = attrs.field(factory=dict)
+    _lookup_plain_values: dict[str, Any] = attrs.field(init=False, factory=dict)
+    policy_fixed_fields: Sequence[str] = attrs.field(init=False, factory=tuple)
 
     dag: DAG | None
     task_group: TaskGroup | None
@@ -364,6 +399,7 @@ class MappedOperator(AbstractOperator):
         for k, v in self.partial_kwargs.items():
             if k in self.template_fields:
                 XComArg.apply_upstream_relationship(self, v)
+        self._lookup_plain_values.update((field, getattr(self, field)) for field in self.scheduling_lookups)
 
     @methodtools.lru_cache(maxsize=None)
     @classmethod
@@ -385,6 +421,9 @@ class MappedOperator(AbstractOperator):
             "partial_kwargs",
             "operator_extra_links",
             "is_stub",
+            "scheduling_lookups",
+            "_lookup_plain_values",
+            "policy_fixed_fields",
         }
 
     @property
@@ -508,6 +547,7 @@ class MappedOperator(AbstractOperator):
     @queue.setter
     def queue(self, value: str) -> None:
         self.partial_kwargs["queue"] = value
+        _note_policy_write(self, "queue")
 
     @property
     def pool(self) -> str:
@@ -516,6 +556,7 @@ class MappedOperator(AbstractOperator):
     @pool.setter
     def pool(self, value: str) -> None:
         self.partial_kwargs["pool"] = value
+        _note_policy_write(self, "pool")
 
     @property
     def pool_slots(self) -> int:
@@ -524,6 +565,7 @@ class MappedOperator(AbstractOperator):
     @pool_slots.setter
     def pool_slots(self, value: int) -> None:
         self.partial_kwargs["pool_slots"] = value
+        _note_policy_write(self, "pool_slots")
 
     @property
     def execution_timeout(self) -> datetime.timedelta | None:
@@ -577,6 +619,7 @@ class MappedOperator(AbstractOperator):
     @priority_weight.setter
     def priority_weight(self, value: int) -> None:
         self.partial_kwargs["priority_weight"] = value
+        _note_policy_write(self, "priority_weight")
 
     @property
     def weight_rule(self) -> WeightRuleParam:

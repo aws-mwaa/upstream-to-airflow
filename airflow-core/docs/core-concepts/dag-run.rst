@@ -234,6 +234,28 @@ The `backfill command <../cli-and-env-variables-ref.html#backfill>`_ will
 re-run all the instances of the dag_id for all the intervals within the start
 date and end date.
 
+To keep a backfill from competing with scheduled runs, bind a task's ``pool``, ``pool_slots``, ``priority_weight``
+or ``queue`` with ``by_run_type(backfill=..., default=...)``, or to a Dag param given in the backfill's conf
+(see :ref:`concepts:params-scheduling-fields`). A backfill whose bound value cannot be used, such as a pool that
+does not exist, is rejected and no runs are created.
+
+A run that the backfill reprocesses (reprocess behavior ``failed`` or ``completed``) becomes a backfill run before
+its task instances are cleared, so they get the backfill's values from their first try in the backfill. Its run
+type changes to ``backfill``, and its conf is replaced by the backfill's conf when the backfill has one; otherwise
+the run keeps its own conf. Before changing the run, Airflow checks it with the run type and conf it will have: the
+values that bindings give its tasks are checked as for a new run. A conf value that the param no longer allows is
+not an error: it gives the param's default, as when the run is cleared. The check uses the Dag version the cleared
+task instances will run on: the latest version with ``run_on_latest_version`` or for a run without a Dag version
+of its own, otherwise the run's own version. A run whose own Dag version can no longer be loaded is not checked,
+because clearing it leaves its task instances' values as they are. A run that fails the check is not changed or
+cleared. The backfill lists it with the reason ``invalid for backfill``, shown in the UI as "Bound task values not
+valid for a backfill run", and a dry run leaves it out.
+
+For example, take a Dag with ``pool=dag.param("pool")`` and ``pool_slots=by_run_type(backfill=4, default=1)``, and a
+pool ``small`` with 2 slots. A run triggered with ``{"pool": "small"}`` is skipped by a backfill without conf,
+because as a backfill run its tasks would ask for 4 slots of ``small``. A backfill with the conf
+``{"pool": "large"}`` reprocesses it.
+
 Re-run Tasks
 ------------
 Some of the tasks can fail during the scheduled run. Once you have fixed
@@ -344,7 +366,9 @@ Example of a parameterized Dag:
     )
 
 
-**Note**: The parameters from ``dag_run.conf`` can only be used in a template field of an operator.
+**Note**: The parameters from ``dag_run.conf`` can only be used in a template field of an operator, or through a
+Dag param bound to a task's ``pool``, ``pool_slots``, ``priority_weight`` or ``queue`` (see
+:ref:`concepts:params-scheduling-fields`).
 
 .. note::
 

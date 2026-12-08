@@ -23,6 +23,7 @@ Internal classes for management of dag backfills.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from datetime import datetime
 from enum import StrEnum
@@ -251,6 +252,7 @@ class BackfillDagRunExceptionReason(StrEnum):
 
     IN_FLIGHT = "in flight"
     ALREADY_EXISTS = "already exists"
+    INVALID_FOR_BACKFILL = "invalid for backfill"
     UNKNOWN = "unknown"
 
 
@@ -325,6 +327,48 @@ def _get_dag_run_no_create_reason(dr, reprocess_behavior: ReprocessBehavior) -> 
     return non_create_reason
 
 
+class _ReprocessCheck:
+    """
+    Decide whether existing runs can be reprocessed as runs of one backfill.
+
+    A run is checked with the run type and conf ``_handle_clear_run`` gives it, against the Dag
+    version that ``dag.clear`` writes its task instances from: the latest (``dag``) when
+    ``run_on_latest_version`` is set or the run has no version, otherwise the run's own version. A run
+    whose own version cannot be loaded is not checked, since ``dag.clear`` then leaves its task
+    instances' values as they are.
+    """
+
+    def __init__(self, *, dag: SerializedDAG, dag_run_conf: dict | None, run_on_latest_version: bool) -> None:
+        from airflow.models.dagbag import DBDagBag
+
+        self._dag = dag
+        self._dag_run_conf = dag_run_conf
+        self._run_on_latest_version = run_on_latest_version
+        self._dag_bag = DBDagBag(load_op_links=False)
+        # Keyed on id() of the Dag; the value keeps that Dag alive so its id is not reused.
+        self._rejections: dict[tuple[int, str], tuple[SerializedDAG, str | None]] = {}
+
+    def get_rejection(self, dr: DagRun, *, session: Session) -> str | None:
+        """Return why ``dr`` cannot be reprocessed by this backfill, or ``None``."""
+        from airflow.models.run_scheduling import SchedulingValueRejected, validate_run_scheduling
+
+        conf = dr.conf if self._dag_run_conf is None else self._dag_run_conf
+        run_dag: SerializedDAG | None = self._dag
+        if not self._run_on_latest_version and dr.created_dag_version_id is not None:
+            run_dag = self._dag_bag.get_dag_for_run(dag_run=dr, session=session)
+        if run_dag is None:
+            return None
+        key = (id(run_dag), json.dumps(conf, sort_keys=True, default=str))
+        if key not in self._rejections:
+            rejection = None
+            try:
+                validate_run_scheduling(run_dag, run_type=DagRunType.BACKFILL_JOB, conf=conf, session=session)
+            except SchedulingValueRejected as e:
+                rejection = str(e)
+            self._rejections[key] = (run_dag, rejection)
+        return self._rejections[key][1]
+
+
 def _validate_backfill_params(
     dag: SerializedDAG,
     reverse: bool,
@@ -332,7 +376,10 @@ def _validate_backfill_params(
     to_date: datetime,
     reprocess_behavior: ReprocessBehavior | None,
     dag_run_conf: dict | None = None,
+    *,
+    session: Session,
 ) -> None:
+    from airflow.models.run_scheduling import SchedulingValueRejected, validate_run_scheduling
 
     if from_date > to_date:
         raise InvalidBackfillDateRange(
@@ -358,6 +405,11 @@ def _validate_backfill_params(
         dag.params.deep_merge(dag_run_conf).validate()
     except ValueError as e:
         raise InvalidBackfillConf(str(e)) from e
+    # A by_run_type() value or a param default can be rejected without any conf.
+    try:
+        validate_run_scheduling(dag, run_type=DagRunType.BACKFILL_JOB, conf=dag_run_conf, session=session)
+    except SchedulingValueRejected as e:
+        raise InvalidBackfillConf(str(e)) from e
 
 
 def _do_dry_run(
@@ -369,6 +421,7 @@ def _do_dry_run(
     reprocess_behavior: ReprocessBehavior,
     session: Session,
     dag_run_conf: dict | None = None,
+    run_on_latest_version: bool = False,
 ) -> Iterable[DagRunInfo]:
     from airflow.models.serialized_dag import SerializedDagModel
 
@@ -391,6 +444,7 @@ def _do_dry_run(
         to_date,
         reprocess_behavior,
         dag_run_conf,
+        session=session,
     )
     dagrun_info_list = _get_info_list(
         dag=dag,
@@ -399,17 +453,21 @@ def _do_dry_run(
         reverse=reverse,
     )
 
+    reprocess_check = _ReprocessCheck(
+        dag=dag, dag_run_conf=dag_run_conf, run_on_latest_version=run_on_latest_version
+    )
     for info in dagrun_info_list:
         if TYPE_CHECKING:
             assert info.logical_date
         dr = session.scalar(
             statement=_get_latest_dag_run_row_query(dag_id=dag_id, info=info),
         )
-        if dr:
-            non_create_reason = _get_dag_run_no_create_reason(dr, reprocess_behavior)
-            if not non_create_reason:
-                yield info
-        else:
+        if not dr:
+            yield info
+        elif _get_dag_run_no_create_reason(dr, reprocess_behavior):
+            continue
+        # A partitioned backfill creates a new run next to the existing one instead of reprocessing it.
+        elif info.partition_key or not reprocess_check.get_rejection(dr, session=session):
             yield info
 
 
@@ -423,6 +481,7 @@ def _create_backfill_dag_run_non_partitioned(
     backfill_sort_ordinal: int,
     triggering_user_name: str | None,
     run_on_latest_version: bool,
+    reprocess_check: _ReprocessCheck,
     session: Session,
 ) -> None:
     from airflow.models.dagrun import DagRun
@@ -454,6 +513,25 @@ def _create_backfill_dag_run_non_partitioned(
                 )
             )
             if lock:
+                if rejection := reprocess_check.get_rejection(dr, session=session):
+                    log.warning(
+                        "Skipping reprocessing of Dag run.",
+                        dag_id=dag.dag_id,
+                        run_id=dr.run_id,
+                        backfill_id=backfill_id,
+                        reason=rejection,
+                    )
+                    session.add(
+                        BackfillDagRun(
+                            backfill_id=backfill_id,
+                            dag_run_id=None,
+                            logical_date=info.logical_date,
+                            partition_key=info.partition_key,
+                            exception_reason=BackfillDagRunExceptionReason.INVALID_FOR_BACKFILL,
+                            sort_ordinal=backfill_sort_ordinal,
+                        )
+                    )
+                    return
                 _handle_clear_run(
                     session=session,
                     dag=dag,
@@ -621,22 +699,15 @@ def _handle_clear_run(
     run_on_latest: bool = False,
     dag_run_conf: dict | None = None,
 ) -> None:
-    """Clear the existing Dag run and update backfill metadata."""
+    """Update backfill metadata on the existing Dag run, then clear it."""
     from sqlalchemy.sql import update
 
     from airflow.models import DagRun
     from airflow.utils.state import DagRunState
     from airflow.utils.types import DagRunType
 
-    dag.clear(
-        run_id=dr.run_id,
-        dag_run_state=DagRunState.QUEUED,
-        session=session,
-        dry_run=False,
-        run_on_latest_version=run_on_latest,
-    )
-
-    # Update backfill_id, run_type, and optionally conf in DagRun table
+    # Update backfill_id, run_type, and optionally conf in DagRun table before clearing, so the
+    # task_instance_mutation_hook that the clear re-runs sees the backfill's run_type and conf.
     stmt = (
         update(DagRun)
         .where(DagRun.logical_date == info.logical_date, DagRun.dag_id == dag.dag_id)
@@ -649,6 +720,13 @@ def _handle_clear_run(
     if dag_run_conf is not None:
         stmt = stmt.values(conf=dag_run_conf)
     session.execute(stmt)
+    dag.clear(
+        run_id=dr.run_id,
+        dag_run_state=DagRunState.QUEUED,
+        session=session,
+        dry_run=False,
+        run_on_latest_version=run_on_latest,
+    )
     session.add(
         BackfillDagRun(
             backfill_id=backfill_id,
@@ -716,6 +794,7 @@ def _create_backfill(
             to_date,
             reprocess_behavior,
             dag_run_conf,
+            session=session,
         )
 
         dagrun_info_list = _get_info_list(
@@ -831,6 +910,10 @@ def _create_runs_non_partitioned(
         if info.partition_key or not info.logical_date:
             raise RuntimeError("Expected all Dag run infos to have logical date and no partition key.")
 
+    reprocess_check = _ReprocessCheck(
+        dag=dag, dag_run_conf=backfill.dag_run_conf, run_on_latest_version=run_on_latest_version
+    )
+
     for backfill_sort_ordinal, info in enumerate(dagrun_info_list, start=1):
         _create_backfill_dag_run_non_partitioned(
             dag=dag,
@@ -841,6 +924,7 @@ def _create_runs_non_partitioned(
             backfill_sort_ordinal=backfill_sort_ordinal,
             triggering_user_name=backfill.triggering_user_name,
             run_on_latest_version=run_on_latest_version,
+            reprocess_check=reprocess_check,
             session=session,
         )
         log.info(

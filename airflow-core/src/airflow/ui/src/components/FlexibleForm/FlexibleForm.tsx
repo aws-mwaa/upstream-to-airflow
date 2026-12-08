@@ -73,6 +73,7 @@ export type FlexibleFormProps = {
   readonly isHITL?: boolean;
   readonly key?: string;
   readonly namespace?: string;
+  readonly paramNotes?: Record<string, Array<string>>;
   readonly setError: (error: boolean) => void;
   readonly subHeader?: string;
 };
@@ -84,6 +85,7 @@ export const FlexibleForm = ({
   initialParamsDict,
   isHITL,
   namespace = "default",
+  paramNotes,
   setError,
   subHeader,
 }: FlexibleFormProps) => {
@@ -162,7 +164,13 @@ export const FlexibleForm = ({
                     (currentSection === flexibleFormDefaultSection && !Boolean(param.schema.section)),
                 )
                 .map(([name]) => (
-                  <Row key={name} name={name} namespace={namespace} onUpdate={onUpdate} />
+                  <Row
+                    key={name}
+                    name={name}
+                    namespace={namespace}
+                    notes={paramNotes?.[name]}
+                    onUpdate={onUpdate}
+                  />
                 ))}
             </Stack>
           </FlatSection>

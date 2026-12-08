@@ -16,7 +16,7 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import { Box, Button, Field, Flex, HStack, Input, Spacer, Text, VStack } from "@chakra-ui/react";
 import dayjs from "dayjs";
@@ -34,6 +34,7 @@ import { isReprocessBehavior, reprocessBehaviors } from "src/constants/reprocess
 import { useCreateBackfill } from "src/queries/useCreateBackfill";
 import { useCreateBackfillDryRun } from "src/queries/useCreateBackfillDryRun";
 import { useDagParams } from "src/queries/useDagParams";
+import { useParamBindingNotes } from "src/queries/useParamBindingNotes";
 import { useParamStore } from "src/queries/useParamStore";
 import { useTogglePause } from "src/queries/useTogglePause";
 
@@ -58,6 +59,7 @@ const RunBackfillForm = ({ dag, disabled = false, onClose }: RunBackfillFormProp
   const [overrideParams, setOverrideParams] = useState(false);
   const [formError, setFormError] = useState(false);
   const initialParamsDict = useDagParams(dag.dag_id, true);
+  const paramNotes = useParamBindingNotes(dag.dag_id);
   const { conf } = useParamStore();
   const { data: dagDetails } = useDagServiceGetDagDetails({ dagId: dag.dag_id });
   const { value: resolvedRunOnLatest } = useRerunWithLatestVersion({
@@ -81,6 +83,17 @@ const RunBackfillForm = ({ dag, disabled = false, onClose }: RunBackfillFormProp
   const values = useWatch<BackfillFormProps>({
     control,
   });
+  // The same conf the backfill is created with, so the preview counts the runs it will reprocess.
+  const dryRunConf = useMemo(() => {
+    if (!overrideParams) {
+      return null;
+    }
+    try {
+      return JSON.parse(values.conf ?? "") as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }, [overrideParams, values.conf]);
   const {
     data,
     error: dryRunError,
@@ -89,7 +102,7 @@ const RunBackfillForm = ({ dag, disabled = false, onClose }: RunBackfillFormProp
     requestBody: {
       requestBody: {
         dag_id: dag.dag_id,
-        dag_run_conf: undefined,
+        dag_run_conf: dryRunConf,
         from_date: values.from_date ?? "",
         max_active_runs: values.max_active_runs ?? 1,
         reprocess_behavior: values.reprocess_behavior,
@@ -290,6 +303,7 @@ const RunBackfillForm = ({ dag, disabled = false, onClose }: RunBackfillFormProp
           control={control}
           errors={errors}
           initialParamsDict={initialParamsDict}
+          paramNotes={paramNotes}
           setErrors={setErrors}
           setFormError={setFormError}
         />

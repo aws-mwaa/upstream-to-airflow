@@ -382,6 +382,12 @@ def create_backfill_dry_run(
 ) -> DryRunBackfillCollectionResponse:
     from_date = timezone.coerce_datetime(body.from_date)
     to_date = timezone.coerce_datetime(body.to_date)
+    resolved_run_on_latest = resolve_run_on_latest_version(
+        body.run_on_latest_version,
+        body.dag_id,
+        session,
+        fallback=True,
+    )
 
     try:
         backfills_dry_run = _do_dry_run(
@@ -391,6 +397,7 @@ def create_backfill_dry_run(
             reverse=body.run_backwards,
             reprocess_behavior=body.reprocess_behavior,
             dag_run_conf=body.dag_run_conf,
+            run_on_latest_version=resolved_run_on_latest,
             session=session,
         )
         backfills = [

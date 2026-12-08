@@ -24,7 +24,7 @@ from airflow.api_fastapi.common.dagbag import dag_bag_from_app
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagbag import DBDagBag
 from airflow.providers.standard.operators.empty import EmptyOperator
-from airflow.sdk import DAG
+from airflow.sdk import DAG, Param, by_run_type
 from airflow.sdk.definitions._internal.expandinput import EXPAND_INPUT_EMPTY
 
 from tests_common.test_utils.asserts import assert_queries_count
@@ -37,6 +37,67 @@ from tests_common.test_utils.db import (
 )
 
 pytestmark = pytest.mark.db_test
+
+BOUND_DAG_ID = "test_bound_dag"
+EXPECTED_BINDINGS = {
+    "bound": [
+        {
+            "field": "pool",
+            "source": "param",
+            "param": "warehouse_pool",
+            "run_types": None,
+            "allowed_values": ["wh_small", "wh_large"],
+            "minimum": None,
+            "maximum": None,
+        },
+        {
+            "field": "pool_slots",
+            "source": "param",
+            "param": "slots",
+            "run_types": None,
+            "allowed_values": [],
+            "minimum": 1,
+            "maximum": 8,
+        },
+        {
+            "field": "priority_weight",
+            "source": "run_type",
+            "param": None,
+            "run_types": {"backfill": 1, "manual": 10, "default": 5},
+            "allowed_values": [1, 10, 5],
+            "minimum": None,
+            "maximum": None,
+        },
+    ],
+    "fixed": [
+        {
+            "field": "queue",
+            "source": "cluster_policy",
+            "param": None,
+            "run_types": None,
+            "allowed_values": [],
+            "minimum": None,
+            "maximum": None,
+        }
+    ],
+}
+
+
+def sync_bound_dag() -> None:
+    params = {
+        "warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"]),
+        "slots": Param(2, type="integer", minimum=1, maximum=8),
+    }
+    with DAG(BOUND_DAG_ID, schedule=None, start_date=datetime(2020, 6, 15), params=params) as dag:
+        EmptyOperator(
+            task_id="bound",
+            pool=dag.param("warehouse_pool"),
+            pool_slots=dag.param("slots"),
+            priority_weight=by_run_type(backfill=1, manual=10, default=5),
+        )
+        fixed = EmptyOperator(task_id="fixed", queue="policy_queue")
+    fixed.policy_fixed_fields = ["queue"]
+    sync_dag_to_db(dag)
 
 
 class TestTaskEndpoint:
@@ -120,6 +181,7 @@ class TestGetTask(TestTaskEndpoint):
             "wait_for_downstream": False,
             "weight_rule": "downstream",
             "is_mapped": False,
+            "bindings": [],
             "doc_md": None,
         }
         response = test_client.get(
@@ -140,6 +202,7 @@ class TestGetTask(TestTaskEndpoint):
             "execution_timeout": None,
             "extra_links": [],
             "is_mapped": True,
+            "bindings": [],
             "operator_name": "EmptyOperator",
             "owner": "airflow",
             "params": {},
@@ -205,6 +268,7 @@ class TestGetTask(TestTaskEndpoint):
             "wait_for_downstream": False,
             "weight_rule": "downstream",
             "is_mapped": False,
+            "bindings": [],
             "doc_md": None,
         }
         downstream_dict = {
@@ -271,6 +335,7 @@ class TestGetTask(TestTaskEndpoint):
             "wait_for_downstream": False,
             "weight_rule": "downstream",
             "is_mapped": False,
+            "bindings": [],
             "doc_md": None,
         }
         response = test_client.get(
@@ -278,6 +343,13 @@ class TestGetTask(TestTaskEndpoint):
         )
         assert response.status_code == 200
         assert response.json() == expected
+
+    @pytest.mark.parametrize("task_id", ["bound", "fixed"])
+    def test_bindings(self, test_client, task_id):
+        sync_bound_dag()
+        response = test_client.get(f"{self.api_prefix}/{BOUND_DAG_ID}/tasks/{task_id}")
+        assert response.status_code == 200
+        assert response.json()["bindings"] == EXPECTED_BINDINGS[task_id]
 
     def test_version_number_describes_the_task_as_it_was(self, test_client, dag_maker, session):
         """A later edit must not change how an earlier version's task is reported."""
@@ -377,6 +449,7 @@ class TestGetTasks(TestTaskEndpoint):
                     "wait_for_downstream": False,
                     "weight_rule": "downstream",
                     "is_mapped": False,
+                    "bindings": [],
                     "doc_md": None,
                 },
                 {
@@ -409,6 +482,7 @@ class TestGetTasks(TestTaskEndpoint):
                     "wait_for_downstream": False,
                     "weight_rule": "downstream",
                     "is_mapped": False,
+                    "bindings": [],
                     "doc_md": None,
                 },
             ],
@@ -433,6 +507,7 @@ class TestGetTasks(TestTaskEndpoint):
                     "execution_timeout": None,
                     "extra_links": [],
                     "is_mapped": True,
+                    "bindings": [],
                     "operator_name": "EmptyOperator",
                     "owner": "airflow",
                     "params": {},
@@ -484,6 +559,7 @@ class TestGetTasks(TestTaskEndpoint):
                     "wait_for_downstream": False,
                     "weight_rule": "downstream",
                     "is_mapped": False,
+                    "bindings": [],
                     "doc_md": None,
                 },
             ],
@@ -539,6 +615,7 @@ class TestGetTasks(TestTaskEndpoint):
                     "wait_for_downstream": False,
                     "weight_rule": "downstream",
                     "is_mapped": False,
+                    "bindings": [],
                     "doc_md": None,
                 }
                 for (task_id, downstream_task_id) in downstream_dict.items()
@@ -550,6 +627,12 @@ class TestGetTasks(TestTaskEndpoint):
             response = test_client.get(f"{self.api_prefix}/{self.unscheduled_dag_id}/tasks")
         assert response.status_code == 200
         assert response.json() == expected
+
+    def test_bindings(self, test_client):
+        sync_bound_dag()
+        response = test_client.get(f"{self.api_prefix}/{BOUND_DAG_ID}/tasks")
+        assert response.status_code == 200
+        assert {task["task_id"]: task["bindings"] for task in response.json()["tasks"]} == EXPECTED_BINDINGS
 
     def test_should_respond_200_ascending_order_by_start_date(self, test_client):
         with assert_queries_count(2):

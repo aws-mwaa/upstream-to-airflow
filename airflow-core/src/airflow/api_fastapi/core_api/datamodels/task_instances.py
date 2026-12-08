@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from pydantic import (
@@ -55,6 +55,32 @@ class LoopIterationResponse(BaseModel):
 
     loop_id: str
     iteration: int = Field(ge=1, description="Position in the enclosing loop, counting from one.")
+
+
+class TaskInstanceBoundFieldResponse(BaseModel):
+    """
+    Where a task instance's value of a bound field came from (AIP-117).
+
+    Worked out when an endpoint that returns a single task instance reads it. The binding is resolved
+    against the run's conf and run type and the task instance's Dag version, and compared with the
+    stored value. ``source`` is ``param`` or ``run_type`` when the stored value is
+    what the binding gives the run (a ``by_run_type()`` default counts as ``run_type``, a param default
+    as ``param``), ``fallback`` when the run's conf value for the param is outside the bound of the task
+    instance's Dag version so its default applies, ``cluster_policy`` when a cluster policy replaced
+    the binding with a literal, and ``changed`` when the stored value differs from what the binding
+    gives: ``task_instance_mutation_hook`` changed it, or it was written under an earlier Dag version,
+    which cannot be told apart.
+    """
+
+    field: Literal["pool", "pool_slots", "priority_weight", "queue"]
+    source: Literal["param", "run_type", "fallback", "cluster_policy", "changed"]
+    param: str | None = Field(
+        default=None, description="The Dag param of a ``dag.param()`` binding, else null."
+    )
+    resolved_value: str | int = Field(
+        description="What the binding gives the field now; for ``priority_weight``, the weight after "
+        "the task's weight rule, which is what the task instance stores."
+    )
 
 
 class TaskInstanceResponse(OmitsMissingRegion, BaseModel):
@@ -113,6 +139,15 @@ class TaskInstanceResponse(OmitsMissingRegion, BaseModel):
     retry_at: datetime | None = Field(
         default=None,
         description="When a task instance waiting to be retried becomes due. Only set in the up_for_retry state.",
+    )
+    bound_fields: list[TaskInstanceBoundFieldResponse] | None = Field(
+        default=None,
+        description="Where the value of each field the task binds with dag.param() or by_run_type(), "
+        "or whose binding a cluster policy replaced, came from. Computed only by the two endpoints that "
+        "get a single task instance: by task id, and by task id and map index. There it is a list, empty "
+        "for a task without bindings or when the task instance's Dag version cannot be loaded. Null, or "
+        "left out by an endpoint that drops null fields, in list, batch, clear and patch responses, and "
+        "in responses of other endpoints that embed a task instance: they do not compute it.",
     )
 
     @field_validator("state_reason", mode="after")

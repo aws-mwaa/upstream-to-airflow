@@ -27,6 +27,7 @@ import type { SkeletonStat } from "src/components/HeaderCardSkeleton";
 import { SmoothOperatorButton } from "src/components/SmoothOperator/SmoothOperator";
 
 import { TaskIcon } from "src/assets/TaskIcon";
+import { describeBinding } from "src/utils/bindings";
 
 /** Widths for the loading card, mirroring the two stats below. */
 export const TASK_STAT_SKELETON: ReadonlyArray<SkeletonStat> = [
@@ -70,6 +71,10 @@ export const Header = ({ error, task }: { readonly error?: unknown; readonly tas
       stats={[
         { label: translate("task.operator"), value: task.operator_name },
         { label: translate("task.triggerRule"), value: task.trigger_rule },
+        ...(task.bindings ?? []).map((binding) => ({
+          label: binding.field,
+          value: describeBinding(binding, translate("task.fixedByClusterPolicy")),
+        })),
       ]}
       title={`${task.task_display_name}${task.is_mapped ? " [ ]" : ""}`}
       type="task"

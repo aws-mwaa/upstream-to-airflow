@@ -11,6 +11,7 @@
     "exceptionReason": {
       "alreadyExists": "Already exists",
       "inFlight": "In flight",
+      "invalidForBackfill": "Bound task values not valid for a backfill run",
       "unknown": "Unknown"
     },
     "maxRuns": "Max Active Runs",
@@ -96,6 +97,8 @@
     "files_other": "{{count, number}} files"
   },
   "flexibleForm": {
+    "bindingNote_one": "Sets `{{field}}` for {{count, number}} task",
+    "bindingNote_other": "Sets `{{field}}` for {{count, number}} tasks",
     "durationPlaceholder": "Enter Duration in ISO 8601 format",
     "placeholder": "Select Value",
     "placeholderArray": "Add a value and press Enter",

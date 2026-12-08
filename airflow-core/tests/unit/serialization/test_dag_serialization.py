@@ -911,6 +911,8 @@ class TestStringifiedDAGs:
                 "partial_kwargs",
                 "expand_input",
                 "weight_rule",
+                # Parse-time state of the SDK task; not serialized.
+                "_lookup_plain_values",
             }
 
         assert serialized_task.task_type == task.task_type
@@ -3773,6 +3775,34 @@ def test_task_is_stub_fails_closed_on_non_boolean(raw):
     ser_dag["dag"]["tasks"][0][Encoding.VAR]["is_stub"] = raw
 
     assert DagSerialization.from_dict(ser_dag).task_dict["simple_task"].is_stub is False
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["unmapped", "mapped"])
+@pytest.mark.parametrize(
+    ("fields", "encoded", "decoded"),
+    [
+        pytest.param(["queue", "pool"], ["pool", "queue"], ("pool", "queue"), id="fixed"),
+        pytest.param([], None, (), id="none-fixed"),
+    ],
+)
+def test_policy_fixed_fields_round_trip(fields, encoded, decoded, mapped):
+    with DAG(dag_id="policy_fixed_fields_dag", schedule=None) as dag:
+        task = MockOperator.partial(task_id="t").expand(arg1=[1, 2]) if mapped else BaseOperator(task_id="t")
+    task.policy_fixed_fields = fields
+
+    ser_dag = DagSerialization.to_dict(dag)
+
+    assert ser_dag["dag"]["tasks"][0][Encoding.VAR].get("policy_fixed_fields") == encoded
+    assert DagSerialization.from_dict(ser_dag).task_dict["t"].policy_fixed_fields == decoded
+
+
+def test_policy_fixed_fields_drops_unknown_fields_on_decode():
+    with DAG(dag_id="policy_fixed_fields_dag", schedule=None) as dag:
+        BaseOperator(task_id="t")
+    ser_dag = DagSerialization.to_dict(dag)
+    ser_dag["dag"]["tasks"][0][Encoding.VAR]["policy_fixed_fields"] = ["executor", "pool"]
+
+    assert DagSerialization.from_dict(ser_dag).task_dict["t"].policy_fixed_fields == ("pool",)
 
 
 def test_handle_v1_serdag():

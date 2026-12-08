@@ -2425,6 +2425,32 @@ export type StructuredLogMessage = {
 };
 
 /**
+ * A task field whose value each run chooses, with ``dag.param()`` or ``by_run_type()`` (AIP-117).
+ *
+ * ``source`` is ``cluster_policy`` for a bound field that a cluster policy assigned while the Dag was
+ * parsed: the field then holds that literal for every run.
+ */
+export type TaskBindingResponse = {
+    field: string;
+    source: 'param' | 'run_type' | 'cluster_policy';
+    param?: string | null;
+    run_types?: {
+    [key: string]: unknown;
+} | null;
+    allowed_values?: Array<unknown>;
+    /**
+     * Set for an integer param bounded by a range.
+     */
+    minimum?: number | null;
+    /**
+     * Set for an integer param bounded by a range.
+     */
+    maximum?: number | null;
+};
+
+export type source = 'param' | 'run_type' | 'cluster_policy';
+
+/**
  * Task collection serializer for responses.
  */
 export type TaskCollectionResponse = {
@@ -2456,6 +2482,36 @@ export type TaskInletAssetReference = {
     created_at: string;
     updated_at: string;
 };
+
+/**
+ * Where a task instance's value of a bound field came from (AIP-117).
+ *
+ * Worked out when an endpoint that returns a single task instance reads it. The binding is resolved
+ * against the run's conf and run type and the task instance's Dag version, and compared with the
+ * stored value. ``source`` is ``param`` or ``run_type`` when the stored value is
+ * what the binding gives the run (a ``by_run_type()`` default counts as ``run_type``, a param default
+ * as ``param``), ``fallback`` when the run's conf value for the param is outside the bound of the task
+ * instance's Dag version so its default applies, ``cluster_policy`` when a cluster policy replaced
+ * the binding with a literal, and ``changed`` when the stored value differs from what the binding
+ * gives: ``task_instance_mutation_hook`` changed it, or it was written under an earlier Dag version,
+ * which cannot be told apart.
+ */
+export type TaskInstanceBoundFieldResponse = {
+    field: 'pool' | 'pool_slots' | 'priority_weight' | 'queue';
+    source: 'param' | 'run_type' | 'fallback' | 'cluster_policy' | 'changed';
+    /**
+     * The Dag param of a ``dag.param()`` binding, else null.
+     */
+    param?: string | null;
+    /**
+     * What the binding gives the field now; for ``priority_weight``, the weight after the task's weight rule, which is what the task instance stores.
+     */
+    resolved_value: string | number;
+};
+
+export type field = 'pool' | 'pool_slots' | 'priority_weight' | 'queue';
+
+export type source2 = 'param' | 'run_type' | 'fallback' | 'cluster_policy' | 'changed';
 
 /**
  * Task instance collection response supporting both offset and cursor pagination.
@@ -2593,6 +2649,10 @@ export type TaskInstanceResponse = {
      * When a task instance waiting to be retried becomes due. Only set in the up_for_retry state.
      */
     retry_at?: string | null;
+    /**
+     * Where the value of each field the task binds with dag.param() or by_run_type(), or whose binding a cluster policy replaced, came from. Computed only by the two endpoints that get a single task instance: by task id, and by task id and map index. There it is a list, empty for a task without bindings or when the task instance's Dag version cannot be loaded. Null, or left out by an endpoint that drops null fields, in list, batch, clear and patch responses, and in responses of other endpoints that embed a task instance: they do not compute it.
+     */
+    bound_fields?: Array<TaskInstanceBoundFieldResponse> | null;
 };
 
 /**
@@ -2691,6 +2751,10 @@ export type TaskResponse = {
     [key: string]: unknown;
 } | null;
     is_mapped: boolean | null;
+    /**
+     * The fields whose value a run chooses, and those a cluster policy fixed instead.
+     */
+    bindings?: Array<TaskBindingResponse>;
     /**
      * Extract and return extra_links.
      */

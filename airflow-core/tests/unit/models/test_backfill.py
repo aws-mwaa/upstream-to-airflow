@@ -24,10 +24,11 @@ from unittest import mock
 
 import pendulum
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from airflow import settings
 from airflow._shared.timezones import timezone
 from airflow.models import DagModel, DagRun, TaskInstance
 from airflow.models.backfill import (
@@ -48,9 +49,14 @@ from airflow.models.backfill import (
     _do_dry_run,
     _get_latest_dag_run_row_query,
     _handle_clear_run,
+    _ReprocessCheck,
 )
+from airflow.models.pool import Pool
+from airflow.models.run_scheduling import validate_run_scheduling
+from airflow.models.serialized_dag import SerializedDagModel
 from airflow.providers.standard.operators.python import PythonOperator
-from airflow.sdk import Asset, CronPartitionTimetable, Param, PartitionedAssetTimetable
+from airflow.sdk import Asset, CronPartitionTimetable, Param, PartitionedAssetTimetable, by_run_type
+from airflow.settings import get_policy_plugin_manager
 from airflow.ti_deps.dep_context import DepContext
 from airflow.timetables.base import DagRunInfo, DataInterval
 from airflow.utils.state import DagRunState, DagSchedulingState, TaskInstanceState
@@ -60,6 +66,7 @@ from airflow.utils.types import DagRunTriggeredByType, DagRunType
 from tests_common.test_utils.db import (
     clear_db_backfills,
     clear_db_dags,
+    clear_db_pools,
     clear_db_runs,
     clear_db_serialized_dags,
 )
@@ -734,6 +741,56 @@ def test_backfill_empty_conf_overrides_existing_dag_run(dag_maker, session):
     assert reprocessed_dr.conf == {}
 
 
+@mock.patch.object(settings.task_instance_mutation_hook, "is_noop", False)
+@mock.patch.object(get_policy_plugin_manager().hook, "task_instance_mutation_hook", autospec=True)
+def test_reprocessed_dag_run_mutation_hook_sees_backfill(mock_hook, dag_maker, session):
+    """The mutation hook re-run when clearing a reprocessed run sees the backfill's run_type and conf."""
+    with dag_maker(schedule="@daily") as dag:
+        PythonOperator(task_id="hi", python_callable=print)
+
+    existing_date = "2021-01-03"
+    dr = dag_maker.create_dagrun(
+        run_id=f"scheduled_{existing_date}",
+        logical_date=timezone.parse(existing_date),
+        run_type=DagRunType.SCHEDULED,
+        session=session,
+        state=DagRunState.SUCCESS,
+        conf={"route": "old"},
+    )
+    for ti in dr.get_task_instances(session=session):
+        ti.state = TaskInstanceState.SUCCESS
+    run_id = dr.run_id
+    session.commit()
+
+    seen = []
+
+    def route_backfill(task_instance, dag_run=None):
+        if dag_run is None or dag_run.run_id != run_id:
+            return
+        seen.append((dag_run.run_type, dag_run.conf))
+        if dag_run.run_type == DagRunType.BACKFILL_JOB:
+            task_instance.queue = "backfill_q"
+
+    mock_hook.side_effect = route_backfill
+    _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=pendulum.parse("2021-01-01"),
+        to_date=pendulum.parse("2021-01-05"),
+        max_active_runs=10,
+        reverse=False,
+        triggering_user_name="pytest",
+        dag_run_conf={"route": "new"},
+        reprocess_behavior=ReprocessBehavior.COMPLETED,
+    )
+
+    session.expunge_all()
+    queue = session.scalar(
+        select(TaskInstance.queue).where(TaskInstance.dag_id == dag.dag_id, TaskInstance.run_id == run_id)
+    )
+    assert seen == [(DagRunType.BACKFILL_JOB, {"route": "new"})]
+    assert queue == "backfill_q"
+
+
 def test_backfill_rejects_invalid_conf(dag_maker, session):
     """Backfill with invalid conf should fail validation before creating any runs."""
 
@@ -778,6 +835,403 @@ def test_backfill_without_conf_rejects_invalid_stored_default(dag_maker, session
         )
 
     assert session.scalar(select(Backfill).where(Backfill.dag_id == dag.dag_id)) is None
+
+
+def test_backfill_rejects_unknown_bound_pool_before_storing_the_backfill(dag_maker, session):
+    with dag_maker(schedule="@daily") as dag:
+        PythonOperator(
+            task_id="hi",
+            python_callable=print,
+            pool=by_run_type(backfill="missing_pool", default="default_pool"),
+        )
+
+    with pytest.raises(InvalidBackfillConf, match="pool='missing_pool' cannot be used for task 'hi'"):
+        _create_backfill(
+            dag_id=dag.dag_id,
+            from_date=pendulum.parse("2021-01-01"),
+            to_date=pendulum.parse("2021-01-05"),
+            max_active_runs=10,
+            reverse=False,
+            triggering_user_name="pytest",
+            dag_run_conf=None,
+        )
+
+    assert session.scalar(select(func.count()).select_from(Backfill)) == 0
+    assert session.scalar(select(DagRun).where(DagRun.dag_id == dag.dag_id)) is None
+
+
+@pytest.fixture
+def warehouse_pools(session):
+    session.add_all(
+        Pool(pool=name, slots=4, include_deferred=False) for name in ("wh_small", "wh_large", "backfill_pool")
+    )
+    session.commit()
+    yield
+    clear_db_pools()
+
+
+@pytest.mark.usefixtures("warehouse_pools")
+def test_reprocessed_run_gets_the_backfill_values(dag_maker, session):
+    params = {"warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"])}
+    with dag_maker(schedule="@daily", params=params) as dag:
+        PythonOperator(
+            task_id="load",
+            python_callable=print,
+            pool=by_run_type(backfill="backfill_pool", default="wh_small"),
+        )
+        PythonOperator(task_id="merge", python_callable=print, pool=dag_maker.dag.param("warehouse_pool"))
+
+    existing_date = "2021-01-03"
+    dag_maker.create_dagrun(
+        run_id=f"scheduled_{existing_date}",
+        logical_date=timezone.parse(existing_date),
+        session=session,
+        state=DagRunState.FAILED,
+    )
+    session.commit()
+
+    _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=pendulum.parse("2021-01-01"),
+        to_date=pendulum.parse("2021-01-05"),
+        max_active_runs=10,
+        reverse=False,
+        triggering_user_name="pytest",
+        dag_run_conf={"warehouse_pool": "wh_large"},
+        reprocess_behavior=ReprocessBehavior.FAILED,
+    )
+
+    session.expunge_all()
+    rows = session.execute(
+        select(TaskInstance.task_id, TaskInstance.pool).where(
+            TaskInstance.dag_id == dag.dag_id, TaskInstance.run_id == f"scheduled_{existing_date}"
+        )
+    )
+    assert dict(rows.tuples().all()) == {"load": "backfill_pool", "merge": "wh_large"}
+
+
+@pytest.mark.usefixtures("warehouse_pools")
+def test_reprocessed_completed_run_gets_the_backfill_values_on_its_next_attempt(dag_maker, session):
+    """The attempt a reprocessed run starts with has the backfill's values, not only its retries."""
+    params = {"q": Param("default_q", enum=["default_q", "backfill_q"])}
+    with dag_maker(schedule="@daily", params=params) as dag:
+        PythonOperator(
+            task_id="load",
+            python_callable=print,
+            pool=by_run_type(backfill="backfill_pool", default="etl_pool"),
+            queue=dag_maker.dag.param("q"),
+        )
+
+    existing_date = "2021-01-03"
+    dr = dag_maker.create_dagrun(
+        run_id=f"scheduled_{existing_date}",
+        logical_date=timezone.parse(existing_date),
+        run_type=DagRunType.SCHEDULED,
+        session=session,
+        state=DagRunState.SUCCESS,
+    )
+    for ti in dr.get_task_instances(session=session):
+        ti.state = TaskInstanceState.SUCCESS
+        ti.try_number = 1
+    session.commit()
+
+    _create_backfill(
+        dag_id=dag.dag_id,
+        from_date=pendulum.parse("2021-01-01"),
+        to_date=pendulum.parse("2021-01-05"),
+        max_active_runs=10,
+        reverse=False,
+        triggering_user_name="pytest",
+        dag_run_conf={"q": "backfill_q"},
+        reprocess_behavior=ReprocessBehavior.COMPLETED,
+    )
+
+    session.expunge_all()
+    row = session.execute(
+        select(TaskInstance.try_number, TaskInstance.pool, TaskInstance.queue).where(
+            TaskInstance.dag_id == dag.dag_id, TaskInstance.run_id == f"scheduled_{existing_date}"
+        )
+    ).one()
+    assert tuple(row) == (2, "backfill_pool", "backfill_q")
+
+
+@pytest.fixture
+def small_and_large_pools(session):
+    session.add_all(
+        [
+            Pool(pool="small", slots=2, include_deferred=False),
+            Pool(pool="large", slots=8, include_deferred=False),
+        ]
+    )
+    session.commit()
+    yield
+    clear_db_pools()
+
+
+REPROCESSED_DATE = "2021-01-03"
+
+
+def _make_pool_bound_dag(dag_maker, *, bundle_version=None, slots_by_run_type=True):
+    params = {"pool": Param("large", enum=["small", "large"])}
+    with dag_maker(schedule="@daily", params=params, bundle_version=bundle_version) as dag:
+        PythonOperator(
+            task_id="load",
+            python_callable=print,
+            pool=dag_maker.dag.param("pool"),
+            pool_slots=by_run_type(backfill=4, default=1) if slots_by_run_type else 1,
+        )
+    return dag
+
+
+def _create_completed_manual_run(dag_maker, session, conf):
+    dr = dag_maker.create_dagrun(
+        run_id=f"manual__{REPROCESSED_DATE}",
+        logical_date=timezone.parse(REPROCESSED_DATE),
+        run_type=DagRunType.MANUAL,
+        session=session,
+        state=DagRunState.SUCCESS,
+        conf=conf,
+    )
+    for ti in dr.get_task_instances(session=session):
+        ti.state = TaskInstanceState.SUCCESS
+        ti.try_number = 1
+    session.commit()
+    return dr
+
+
+def _get_reprocessed_bdr(session, backfill_id):
+    return session.scalar(
+        select(BackfillDagRun).where(
+            BackfillDagRun.backfill_id == backfill_id,
+            BackfillDagRun.logical_date == timezone.parse(REPROCESSED_DATE),
+        )
+    )
+
+
+def _backfill_reprocessing_completed(dag_id, dag_run_conf, **kwargs):
+    return _create_backfill(
+        dag_id=dag_id,
+        from_date=pendulum.parse("2021-01-01"),
+        to_date=pendulum.parse("2021-01-05"),
+        max_active_runs=10,
+        reverse=False,
+        triggering_user_name="pytest",
+        dag_run_conf=dag_run_conf,
+        reprocess_behavior=ReprocessBehavior.COMPLETED,
+        **kwargs,
+    )
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+def test_reprocessed_run_rejected_with_its_own_conf_is_skipped(dag_maker, session, caplog):
+    """The run would get pool small from its conf and pool_slots 4 as a backfill run, more than small has."""
+    dag = _make_pool_bound_dag(dag_maker)
+    dr = _create_completed_manual_run(dag_maker, session, conf={"pool": "small"})
+
+    b = _backfill_reprocessing_completed(dag.dag_id, dag_run_conf=None)
+
+    session.expunge_all()
+    bdr = _get_reprocessed_bdr(session, b.id)
+    assert (bdr.dag_run_id, bdr.exception_reason) == (
+        None,
+        BackfillDagRunExceptionReason.INVALID_FOR_BACKFILL,
+    )
+    dr = session.scalar(select(DagRun).where(DagRun.id == dr.id))
+    assert (dr.run_type, dr.conf, dr.state, dr.backfill_id) == (
+        DagRunType.MANUAL,
+        {"pool": "small"},
+        DagRunState.SUCCESS,
+        None,
+    )
+    ti = session.scalar(select(TaskInstance).where(TaskInstance.run_id == dr.run_id))
+    assert (ti.state, ti.try_number, ti.pool, ti.pool_slots) == (TaskInstanceState.SUCCESS, 1, "small", 1)
+    assert {
+        "event": "Skipping reprocessing of Dag run.",
+        "run_id": dr.run_id,
+        "reason": "pool_slots=4 cannot be used for task 'load' in this run",
+    } in caplog
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+def test_reprocessed_run_with_backfill_conf_is_validated_with_that_conf(dag_maker, session):
+    dag = _make_pool_bound_dag(dag_maker)
+    dr = _create_completed_manual_run(dag_maker, session, conf={"pool": "small"})
+
+    b = _backfill_reprocessing_completed(dag.dag_id, dag_run_conf={"pool": "large"})
+
+    session.expunge_all()
+    bdr = _get_reprocessed_bdr(session, b.id)
+    assert (bdr.dag_run_id, bdr.exception_reason) == (dr.id, None)
+    dr = session.scalar(select(DagRun).where(DagRun.id == dr.id))
+    assert (dr.run_type, dr.conf, dr.state) == (
+        DagRunType.BACKFILL_JOB,
+        {"pool": "large"},
+        DagRunState.QUEUED,
+    )
+    ti = session.scalar(select(TaskInstance).where(TaskInstance.run_id == dr.run_id))
+    assert (ti.state, ti.pool, ti.pool_slots) == (None, "large", 4)
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+def test_reprocessed_run_whose_conf_is_outside_the_bound_gets_the_default(dag_maker, session):
+    """As when the run is cleared by hand: the value falls back to the param's default."""
+    dag = _make_pool_bound_dag(dag_maker, slots_by_run_type=False)
+    dr = _create_completed_manual_run(dag_maker, session, conf={"pool": "small"})
+    # A conf the params of an earlier Dag version accepted.
+    session.execute(update(DagRun).where(DagRun.id == dr.id).values(conf={"pool": "removed"}))
+    session.commit()
+
+    b = _backfill_reprocessing_completed(dag.dag_id, dag_run_conf=None)
+
+    session.expunge_all()
+    bdr = _get_reprocessed_bdr(session, b.id)
+    assert (bdr.dag_run_id, bdr.exception_reason) == (dr.id, None)
+    ti = session.scalar(select(TaskInstance).where(TaskInstance.run_id == dr.run_id))
+    assert ti.pool == "large"
+
+
+def _dry_run_reprocessing_completed(dag_id, dag_run_conf, session, **kwargs):
+    return list(
+        _do_dry_run(
+            dag_id=dag_id,
+            from_date=pendulum.parse("2021-01-01"),
+            to_date=pendulum.parse("2021-01-05"),
+            reverse=False,
+            reprocess_behavior=ReprocessBehavior.COMPLETED,
+            dag_run_conf=dag_run_conf,
+            session=session,
+            **kwargs,
+        )
+    )
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+@pytest.mark.parametrize(
+    ("run_on_latest_version", "drop_run_version", "expected_reason"),
+    [
+        pytest.param(False, False, None, id="run-version-has-no-run-type-binding"),
+        pytest.param(True, False, BackfillDagRunExceptionReason.INVALID_FOR_BACKFILL, id="latest-version"),
+        pytest.param(False, True, None, id="run-version-not-loadable-is-not-checked"),
+    ],
+)
+def test_reprocessed_run_is_validated_against_the_version_it_is_cleared_on(
+    run_on_latest_version, drop_run_version, expected_reason, dag_maker, session
+):
+    _make_pool_bound_dag(dag_maker, bundle_version="v1", slots_by_run_type=False)
+    dr = _create_completed_manual_run(dag_maker, session, conf={"pool": "small"})
+    dag = _make_pool_bound_dag(dag_maker, bundle_version="v2")
+    session.commit()
+    assert dr.bundle_version == "v1"
+    if drop_run_version:
+        session.execute(
+            delete(SerializedDagModel).where(SerializedDagModel.dag_version_id == dr.created_dag_version_id)
+        )
+        session.commit()
+        session.expunge_all()
+
+    infos = _dry_run_reprocessing_completed(
+        dag.dag_id, dag_run_conf=None, session=session, run_on_latest_version=run_on_latest_version
+    )
+    b = _backfill_reprocessing_completed(
+        dag.dag_id, dag_run_conf=None, run_on_latest_version=run_on_latest_version
+    )
+
+    session.expunge_all()
+    assert _get_reprocessed_bdr(session, b.id).exception_reason == expected_reason
+    dry_run_dates = {info.logical_date for info in infos}
+    assert (timezone.parse(REPROCESSED_DATE) in dry_run_dates) is (expected_reason is None)
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+def test_reprocess_check_validates_each_dag_version_and_conf_once(dag_maker, session):
+    dag = _make_pool_bound_dag(dag_maker)
+    runs = [
+        dag_maker.create_dagrun(
+            run_id=f"manual__{day}",
+            logical_date=timezone.parse(day),
+            run_type=DagRunType.MANUAL,
+            state=DagRunState.SUCCESS,
+            conf=conf,
+            session=session,
+        )
+        for day, conf in [
+            ("2021-01-02", {"pool": "small"}),
+            ("2021-01-03", {"pool": "large"}),
+            ("2021-01-04", {"pool": "small"}),
+        ]
+    ]
+    session.commit()
+    serialized_dag = session.scalar(SerializedDagModel.latest_item_select_object(dag.dag_id)).dag
+    check = _ReprocessCheck(dag=serialized_dag, dag_run_conf=None, run_on_latest_version=False)
+
+    with mock.patch(
+        "airflow.models.run_scheduling.validate_run_scheduling",
+        autospec=True,
+        side_effect=validate_run_scheduling,
+    ) as mock_validate:
+        rejections = [check.get_rejection(dr, session=session) for dr in runs]
+
+    assert [r is None for r in rejections] == [False, True, False]
+    assert mock_validate.call_count == 2
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+def test_do_dry_run_lists_partition_whose_existing_run_backfill_would_reject(dag_maker, session):
+    """A partitioned backfill creates a new run with its own conf, so the old run's conf does not matter."""
+    params = {"pool": Param("large", enum=["small", "large"])}
+    with dag_maker(schedule=CronPartitionTimetable("0 0 * * *", timezone="UTC"), params=params) as dag:
+        PythonOperator(
+            task_id="load",
+            python_callable=print,
+            pool=dag_maker.dag.param("pool"),
+            pool_slots=by_run_type(backfill=4, default=1),
+        )
+    infos = list(
+        dag.iter_dagrun_infos_between(pendulum.datetime(2026, 2, 18), pendulum.datetime(2026, 2, 20))
+    )
+    existing = infos[1]
+    dag_maker.create_dagrun(
+        run_id=f"manual__{existing.partition_key}",
+        logical_date=None,
+        partition_key=existing.partition_key,
+        partition_date=existing.partition_date,
+        run_type=DagRunType.MANUAL,
+        state=DagRunState.SUCCESS,
+        conf={"pool": "small"},
+        session=session,
+    )
+    session.commit()
+
+    dry_run_infos = list(
+        _do_dry_run(
+            dag_id=dag.dag_id,
+            from_date=pendulum.datetime(2026, 2, 18),
+            to_date=pendulum.datetime(2026, 2, 20),
+            reverse=False,
+            reprocess_behavior=ReprocessBehavior.COMPLETED,
+            session=session,
+        )
+    )
+
+    assert [i.partition_key for i in dry_run_infos] == [i.partition_key for i in infos]
+
+
+@pytest.mark.usefixtures("small_and_large_pools")
+@pytest.mark.parametrize(
+    ("dag_run_conf", "includes_existing_run"),
+    [(None, False), ({"pool": "large"}, True)],
+)
+def test_do_dry_run_skips_reprocessed_runs_backfill_would_skip(
+    dag_run_conf, includes_existing_run, dag_maker, session
+):
+    dag = _make_pool_bound_dag(dag_maker)
+    _create_completed_manual_run(dag_maker, session, conf={"pool": "small"})
+
+    infos = _dry_run_reprocessing_completed(dag.dag_id, dag_run_conf=dag_run_conf, session=session)
+
+    logical_dates = {info.logical_date for info in infos}
+    assert len(logical_dates) > 1
+    assert (timezone.parse(REPROCESSED_DATE) in logical_dates) is includes_existing_run
 
 
 def test_do_dry_run_rejects_invalid_conf(dag_maker, session):

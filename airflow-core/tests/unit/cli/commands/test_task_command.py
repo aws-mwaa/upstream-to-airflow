@@ -47,7 +47,7 @@ from airflow.models.dynamic_region import SENTINEL_REGION_ID, DynamicRegion
 from airflow.models.serialized_dag import SerializedDagModel
 from airflow.providers.standard.operators.bash import BashOperator
 from airflow.providers.standard.operators.python import PythonOperator
-from airflow.sdk import DAG as SdkDAG, BaseOperator, task_group
+from airflow.sdk import DAG as SdkDAG, BaseOperator, Param, task_group
 from airflow.sdk.definitions._internal.loop import create_loop
 from airflow.serialization.serialized_objects import DagSerialization, LazyDeserializedDAG
 from airflow.utils.session import create_session
@@ -286,6 +286,20 @@ def test_cli_missing_mapped_slot_is_created_ad_hoc_in_existing_expansion(
     assert session.scalars(select(DynamicRegion).where(DynamicRegion.dag_id == dr.dag_id)).all() == (
         [region] if regional_expansion else []
     )
+
+
+def test_cli_lookup_keeps_bound_values_of_existing_task_instance(dag_maker, session):
+    params = {"warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"])}
+    with dag_maker(serialized=True, params=params):
+        BashOperator(task_id="t", bash_command="echo", pool=dag_maker.dag.param("warehouse_pool"))
+    # A scheduled run, so the pools need not exist.
+    dr = dag_maker.create_dagrun(run_type=DagRunType.SCHEDULED, conf={"warehouse_pool": "wh_large"})
+
+    ti, _ = task_command._get_ti(
+        dag_maker.serialized_dag.get_task("t"), -1, logical_date_or_run_id=dr.run_id, session=session
+    )
+
+    assert ti.pool == "wh_large"
 
 
 @pytest.mark.parametrize("create_if_necessary", ["db", "memory"])

@@ -4161,6 +4161,22 @@ class TestTriggerDagRun:
         assert response.status_code == 400
         assert "Invalid input for param validated_number" in response.json()["detail"]
 
+    def test_should_respond_400_for_bound_pool_that_does_not_exist(self, test_client, dag_maker, session):
+        params = {"warehouse_pool": Param("default_pool", enum=["default_pool", "nowhere"])}
+        with dag_maker("bound_pool", schedule=None, params=params, session=session, serialized=True):
+            EmptyOperator(task_id="load", pool=dag_maker.dag.param("warehouse_pool"))
+        session.commit()
+
+        response = test_client.post(
+            "/dags/bound_pool/dagRuns", json={"logical_date": None, "conf": {"warehouse_pool": "nowhere"}}
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "pool='nowhere' cannot be used for task 'load' in this run"
+        assert (
+            session.scalar(select(func.count()).select_from(DagRun).where(DagRun.dag_id == "bound_pool")) == 0
+        )
+
     def test_response_404(self, test_client):
         now = timezone.utcnow().isoformat()
         response = test_client.post("/dags/randoms/dagRuns", json={"logical_date": now})

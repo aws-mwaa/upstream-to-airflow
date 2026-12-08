@@ -51,6 +51,8 @@ const translateExceptionReason = (reason: string, translate: (key: string) => st
       return translate("components:backfill.exceptionReason.alreadyExists");
     case "in flight":
       return translate("components:backfill.exceptionReason.inFlight");
+    case "invalid for backfill":
+      return translate("components:backfill.exceptionReason.invalidForBackfill");
     case "unknown":
       return translate("components:backfill.exceptionReason.unknown");
     default:

@@ -33,6 +33,7 @@ import { isRequired } from "./isParamRequired";
 export const FieldRow = ({
   name,
   namespace = "default",
+  notes,
   onUpdate: rowOnUpdate,
 }: FlexibleFormElementProps) => {
   const { t: translate } = useTranslation("components");
@@ -77,6 +78,11 @@ export const FieldRow = ({
         ) : (
           <Field.HelperText>{param.description}</Field.HelperText>
         )}
+        {notes?.map((note) => (
+          <Field.HelperText key={note}>
+            <ReactMarkdown>{note}</ReactMarkdown>
+          </Field.HelperText>
+        ))}
         {isValid ? undefined : <Field.ErrorText>{String(error)}</Field.ErrorText>}
       </Stack>
     </Field.Root>

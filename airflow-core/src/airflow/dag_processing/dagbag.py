@@ -47,6 +47,7 @@ from airflow.executors.executor_loader import ExecutorLoader
 from airflow.listeners.listener import get_listener_manager
 from airflow.models.pool import Pool
 from airflow.sdk.definitions.context import _AIRFLOW_PARSING_CONTEXT_BUNDLE_NAME  # noqa: SDK001
+from airflow.sdk.definitions.lookup import apply_policy_writes  # noqa: SDK001
 from airflow.sdk.exceptions import AirflowDagCycleException, TaskGroupCycleDeprecationWarning
 from airflow.sdk.importers import DagImportError, get_importer_registry
 from airflow.serialization.definitions.dag import SerializedDAG
@@ -157,13 +158,16 @@ def _assign_default_team_pools(
     dag: DAG,
     bundle_name: str | None = None,
 ) -> None:
-    """Assign the default team pool to tasks that do not explicitly specify a pool."""
+    """Assign the default team pool to tasks whose pool, literal or bound, is the default pool."""
     if not (dag_team_name := _get_bundle_team_name(bundle_name)):
         return
 
+    team_pool = Pool.get_default_team_pool_name(dag_team_name)
     for task in dag.tasks:
         if task.pool == Pool.DEFAULT_POOL_NAME:
-            task.pool = Pool.get_default_team_pool_name(dag_team_name)
+            task.pool = team_pool
+        if (lookup := task.scheduling_lookups.get("pool")) is not None:
+            task.scheduling_lookups["pool"] = lookup.rename_value(Pool.DEFAULT_POOL_NAME, team_pool)
 
 
 class DagBag(LoggingMixin):
@@ -468,6 +472,8 @@ class DagBag(LoggingMixin):
             return dag_warnings
 
         for dag in self.dags.values():
+            # AIP-117: once apache/airflow#78007 restores this warning, add the pools a binding can give
+            # each task, from SerializedLookup.get_possible_values() on the serialized Dag.
             nonexistent_pools = {task.pool for task in dag.tasks} - self.known_pools
             if nonexistent_pools:
                 dag_warnings.add(
@@ -517,24 +523,28 @@ class DagBag(LoggingMixin):
         dag.last_loaded = timezone.utcnow()
 
         try:
-            settings.dag_policy(dag)
+            # _assign_default_team_pools ran before this, so its renames are not policy writes.
+            with apply_policy_writes(dag):
+                settings.dag_policy(dag)
 
-            for task in dag.tasks:
-                if getattr(task, "end_from_trigger", False) and get_listener_manager().has_listeners:
-                    raise AirflowException(
-                        "Listeners are not supported with end_from_trigger=True for deferrable operators. "
-                        "Task %s in DAG %s has end_from_trigger=True with listeners from plugins. "
-                        "Set end_from_trigger=False to use listeners.",
-                        task.task_id,
-                        dag.dag_id,
-                    )
+                for task in dag.tasks:
+                    if getattr(task, "end_from_trigger", False) and get_listener_manager().has_listeners:
+                        raise AirflowException(
+                            "Listeners are not supported with end_from_trigger=True for deferrable operators. "
+                            "Task %s in DAG %s has end_from_trigger=True with listeners from plugins. "
+                            "Set end_from_trigger=False to use listeners.",
+                            task.task_id,
+                            dag.dag_id,
+                        )
 
-                settings.task_policy(task)
+                    settings.task_policy(task)
         except (AirflowClusterPolicyViolation, AirflowClusterPolicySkipDag):
             raise
         except Exception as e:
             self.log.exception(e)
             raise AirflowClusterPolicyError(e)
+        # A policy can give a task a custom weight strategy after DAG.validate() checked it.
+        dag.validate_bound_weight_rules()
         self._add_to_bag(dag)
         # Only once bagged: a rejected duplicate must not touch the warning of the Dag it lost to.
         if task_group_cycle_warning is None:

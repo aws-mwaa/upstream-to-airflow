@@ -85,3 +85,34 @@ for the heavy task to complete before they are executed. Here, in terms of resou
 This implementation can prevent overwhelming system resources, which (in this example) could occur when a heavy and a light task are running concurrently.
 On the other hand, both light tasks can run concurrently since they only occupy one pool slot each, while the heavy task would have to wait for two pool
 slots to become available before getting executed.
+
+.. _concepts:pool-per-run:
+
+Choosing a pool per run
+-----------------------
+
+``pool`` and ``pool_slots`` can be bound to a Dag param or to the run type, so that each run picks its pool:
+
+.. code-block:: python
+
+    with DAG(
+        "regional_sync",
+        params={"warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"])},
+    ) as dag:
+        LoadOperator(task_id="load", pool=dag.param("warehouse_pool"))
+        MergeOperator(task_id="merge", pool=by_run_type(backfill="backfill_pool", default="etl_pool"))
+
+See :ref:`concepts:params-scheduling-fields` for what the param needs and how the value is applied.
+
+A run created by a request (the UI, the REST API, the CLI, ``TriggerDagRunOperator``, a backfill or an asset
+materialization) is rejected when a bound value, the default included, names a pool that does not exist or belongs
+to another team, or asks for more ``pool_slots`` than the pool has. The REST API returns 400, or 422 for a backfill,
+and no run is created. Scheduled and asset-triggered runs are not checked: their task instances wait, as with a
+literal pool that does not exist. ``dag.test()`` and ``airflow tasks test`` do not wait for pool slots, so they skip
+this check; the param's bound still applies.
+
+An existing run that a backfill reprocesses gets the same check, with the backfill's run type and the conf the run
+will have. A run that fails it is skipped and listed in the backfill with the reason ``invalid for backfill``; the
+other runs of the backfill go ahead.
+
+In a team's bundle, a bound value of ``default_pool`` becomes the team's default pool, as a literal does.

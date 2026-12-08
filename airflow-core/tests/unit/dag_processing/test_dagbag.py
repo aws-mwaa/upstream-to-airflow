@@ -29,6 +29,7 @@ import zipfile
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest import mock
 from unittest.mock import patch
 
@@ -36,6 +37,7 @@ import pytest
 from sqlalchemy import select
 
 from airflow import settings
+from airflow.dag_processing.bundles.manager import _InternalBundleConfig
 from airflow.dag_processing.dagbag import (
     BundleDagBag,
     DagBag,
@@ -51,7 +53,7 @@ from airflow.models.dagwarning import DagWarning, DagWarningType
 from airflow.models.errors import ParseImportError
 from airflow.models.pool import Pool
 from airflow.models.serialized_dag import SerializedDagModel
-from airflow.sdk import DAG, BaseOperator, TaskGroup
+from airflow.sdk import DAG, BaseOperator, Param, TaskGroup, by_run_type, task as task_decorator
 from airflow.sdk.definitions.context import _AIRFLOW_PARSING_CONTEXT_BUNDLE_NAME
 from airflow.sdk.exceptions import AirflowConfigException, TaskGroupCycleDeprecationWarning
 from airflow.sdk.importers import (
@@ -114,6 +116,23 @@ def db_clean_up():
     db.clear_db_runs()
     db.clear_db_serialized_dags()
     db.clear_dag_specific_permissions()
+
+
+def _make_bound_scheduling_dag(*, mapped: bool) -> DAG:
+    params = {"p": Param("wh_small", enum=["wh_small", "wh_large"])}
+    with DAG("test", schedule=None, params=params) as dag:
+        bindings: dict[str, Any] = {"pool": dag.param("p"), "pool_slots": by_run_type(backfill=2, default=1)}
+        if mapped:
+
+            @task_decorator(**bindings)
+            def work(x):
+                pass
+
+            work.expand(x=[1, 2])
+        else:
+            BaseOperator(task_id="work", **bindings)
+    dag.validate()
+    return dag
 
 
 class TestValidateExecutorFields:
@@ -505,6 +524,110 @@ class TestDagBag:
         assert dag is not None
         assert not dagbag.import_errors
         assert dag.task_dict["task1"].pool == expected_pool
+
+    @pytest.mark.parametrize(
+        "pool_arg",
+        [
+            pytest.param('by_run_type(backfill="backfill_pool", default="default_pool")', id="by-run-type"),
+            pytest.param('dag.param("p")', id="param"),
+        ],
+    )
+    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
+    def test_bound_default_pool_replaced_with_team_pool(self, mock_manager, tmp_path, pool_arg):
+        mock_manager.return_value._bundle_config = {
+            "test_bundle": mock.MagicMock(spec=_InternalBundleConfig, team_name="team_a")
+        }
+        (tmp_path / "test_dag.py").write_text(
+            textwrap.dedent(
+                f"""
+                from airflow.sdk import DAG, Param, by_run_type
+
+                from airflow.providers.standard.operators.empty import EmptyOperator
+
+                params = {{"p": Param("default_pool", enum=["default_pool", "wh_large"])}}
+                with DAG("my_dag", schedule=None, params=params) as dag:
+                    EmptyOperator(task_id="task1", pool={pool_arg})
+                """
+            )
+        )
+
+        with conf_vars({("core", "multi_team"): "True"}):
+            dagbag = DagBag(dag_folder=os.fspath(tmp_path), bundle_name="test_bundle")
+
+        assert not dagbag.import_errors
+        team_pool = Pool.get_default_team_pool_name("team_a")
+        serialized = DagSerialization.to_dict(dagbag.get_dag("my_dag"))
+        task = DagSerialization.from_dict(serialized).task_dict["task1"]
+        assert task.pool == team_pool
+        lookup = task.scheduling_lookups["pool"]
+        assert lookup.resolve("pool", params={"p": "default_pool"}, run_type="manual") == team_pool
+
+    @pytest.mark.parametrize(
+        ("assign", "expected_pool", "expected_lookups", "expected_fixed"),
+        [
+            pytest.param(
+                False,
+                Pool.get_default_team_pool_name("team_a"),
+                {
+                    "pool": {
+                        "sources": [{"kind": "param", "name": "p"}],
+                        "renames": {"default_pool": Pool.get_default_team_pool_name("team_a")},
+                    }
+                },
+                (),
+                id="read",
+            ),
+            pytest.param(True, "default_pool", {}, ["pool"], id="assign-default-pool"),
+        ],
+    )
+    @mock.patch("airflow.settings.task_policy", autospec=True)
+    @patch("airflow.dag_processing.bundles.manager.DagBundlesManager", autospec=True)
+    def test_team_default_pool_rename_is_not_a_policy_write(
+        self,
+        mock_manager,
+        mock_task_policy,
+        tmp_path,
+        assign,
+        expected_pool,
+        expected_lookups,
+        expected_fixed,
+    ):
+        seen = []
+
+        def policy(op):
+            seen.append(op.pool)
+            if assign:
+                op.pool = "default_pool"
+
+        mock_task_policy.side_effect = policy
+        mock_manager.return_value._bundle_config = {
+            "test_bundle": mock.MagicMock(spec=_InternalBundleConfig, team_name="team_a")
+        }
+        (tmp_path / "test_dag.py").write_text(
+            textwrap.dedent(
+                """
+                from airflow.sdk import DAG, Param
+
+                from airflow.providers.standard.operators.empty import EmptyOperator
+
+                params = {"p": Param("default_pool", enum=["default_pool", "wh_large"])}
+                with DAG("my_dag", schedule=None, params=params) as dag:
+                    EmptyOperator(task_id="task1", pool=dag.param("p"))
+                """
+            )
+        )
+
+        with conf_vars({("core", "multi_team"): "True"}):
+            dagbag = DagBag(dag_folder=os.fspath(tmp_path), bundle_name="test_bundle")
+
+        assert not dagbag.import_errors
+        assert seen == [Pool.get_default_team_pool_name("team_a")]
+        op = dagbag.get_dag("my_dag").get_task("task1")
+        assert op.pool == expected_pool
+        assert {
+            field: lookup.serialize() for field, lookup in op.scheduling_lookups.items()
+        } == expected_lookups
+        assert op.policy_fixed_fields == expected_fixed
 
     def test_get_existing_dag(self, tmp_path, standard_example_dags_folder):
         """
@@ -1316,6 +1439,132 @@ with airflow.DAG(
         assert len(dagbag.dag_ids) == 0
         assert "has no tags" in dagbag.import_errors[dag_file]
 
+    @pytest.mark.parametrize("mapped", [pytest.param(False, id="task"), pytest.param(True, id="mapped")])
+    @pytest.mark.parametrize(
+        ("policy", "expected_pool", "expected_lookups", "expected_fixed"),
+        [
+            pytest.param(
+                lambda op: setattr(op, "pool", "etl_pool"), "etl_pool", {"pool_slots"}, ["pool"], id="assign"
+            ),
+            pytest.param(
+                lambda op: setattr(op, "pool", "wh_small"),
+                "wh_small",
+                {"pool_slots"},
+                ["pool"],
+                id="assign-parse-time-value",
+            ),
+            pytest.param(lambda op: op.pool, "wh_small", {"pool", "pool_slots"}, (), id="read"),
+        ],
+    )
+    @mock.patch("airflow.settings.task_policy", autospec=True)
+    def test_task_policy_assignment_replaces_binding(
+        self, mock_task_policy, policy, expected_pool, expected_lookups, expected_fixed, mapped
+    ):
+        mock_task_policy.side_effect = policy
+        dag = _make_bound_scheduling_dag(mapped=mapped)
+
+        DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+        op = dag.get_task("work")
+        assert op.pool == expected_pool
+        assert set(op.scheduling_lookups) == expected_lookups
+        assert op.policy_fixed_fields == expected_fixed
+
+    @mock.patch("airflow.settings.task_policy", autospec=True)
+    def test_policy_giving_custom_weight_strategy_next_to_bound_weight_is_rejected(self, mock_task_policy):
+        def policy(task):
+            if task.task_id == "plain":
+                task.weight_rule = "unit.dag_processing.CustomWeightStrategy"
+
+        mock_task_policy.side_effect = policy
+        params = {"w": Param(5, type="integer", minimum=1, maximum=10)}
+        with DAG("bound_weight", schedule=None, params=params) as dag:
+            BaseOperator(task_id="bound", priority_weight=dag.param("w"))
+            BaseOperator(task_id="plain")
+        dag.validate()
+
+        with pytest.raises(ValueError, match="custom weight strategy"):
+            DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+    @mock.patch("airflow.settings.dag_policy", autospec=True)
+    def test_dag_policy_assignment_replaces_binding(self, mock_dag_policy):
+        def policy(dag):
+            for op in dag.tasks:
+                op.pool_slots = 4
+
+        mock_dag_policy.side_effect = policy
+        dag = _make_bound_scheduling_dag(mapped=False)
+
+        DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+        op = dag.get_task("work")
+        assert op.pool_slots == 4
+        assert set(op.scheduling_lookups) == {"pool"}
+        assert op.policy_fixed_fields == ["pool_slots"]
+
+    @pytest.mark.parametrize("mapped", [pytest.param(False, id="task"), pytest.param(True, id="mapped")])
+    @mock.patch("airflow.settings.task_policy", autospec=True)
+    def test_policy_fixed_fields_are_serialized(self, mock_task_policy, mapped):
+        mock_task_policy.side_effect = lambda op: setattr(op, "pool", "etl_pool")
+        dag = _make_bound_scheduling_dag(mapped=mapped)
+        DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+        serialized = DagSerialization.to_dict(dag)
+
+        encoded = serialized["dag"]["tasks"][0]["__var"]
+        assert encoded["policy_fixed_fields"] == ["pool"]
+        assert set(encoded["scheduling_lookups"]) == {"pool_slots"}
+        assert DagSerialization.from_dict(serialized).get_task("work").policy_fixed_fields == ("pool",)
+
+    @pytest.mark.parametrize(
+        ("policy", "expected_pool", "expected_lookups", "expected_fixed"),
+        [
+            pytest.param(
+                lambda op: op.partial_kwargs.__setitem__("pool", "etl_pool"),
+                "etl_pool",
+                {"pool_slots"},
+                ["pool"],
+                id="item",
+            ),
+            pytest.param(
+                lambda op: setattr(op, "partial_kwargs", {**op.partial_kwargs, "pool": "etl_pool"}),
+                "etl_pool",
+                {"pool_slots"},
+                ["pool"],
+                id="replace-dict",
+            ),
+        ],
+    )
+    @mock.patch("airflow.settings.task_policy", autospec=True)
+    def test_task_policy_writing_partial_kwargs_replaces_binding(
+        self, mock_task_policy, policy, expected_pool, expected_lookups, expected_fixed
+    ):
+        mock_task_policy.side_effect = policy
+        dag = _make_bound_scheduling_dag(mapped=True)
+
+        DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+        encoded = DagSerialization.to_dict(dag)["dag"]["tasks"][0]["__var"]
+        assert encoded["partial_kwargs"]["pool"] == expected_pool
+        assert set(encoded["scheduling_lookups"]) == expected_lookups
+        assert encoded["policy_fixed_fields"] == expected_fixed
+
+    @mock.patch("airflow.settings.dag_policy", autospec=True)
+    def test_dag_policy_writing_partial_kwargs_replaces_binding(self, mock_dag_policy):
+        def policy(dag):
+            for op in dag.tasks:
+                op.partial_kwargs["pool"] = "etl_pool"
+
+        mock_dag_policy.side_effect = policy
+        dag = _make_bound_scheduling_dag(mapped=True)
+
+        DagBag(dag_folder="", collect_dags=False).bag_dag(dag)
+
+        encoded = DagSerialization.to_dict(dag)["dag"]["tasks"][0]["__var"]
+        assert encoded["partial_kwargs"]["pool"] == "etl_pool"
+        assert encoded["policy_fixed_fields"] == ["pool"]
+        assert set(encoded["scheduling_lookups"]) == {"pool_slots"}
+
     def test_dagbag_dag_collection(self):
         dagbag = DagBag(
             dag_folder=TEST_DAGS_FOLDER,
@@ -1411,6 +1660,23 @@ with airflow.DAG(
         dagbag = DagBag(dag_folder="", collect_dags=False, known_pools=known_pools)
         dagbag.bag_dag(dag)
         assert dagbag.dag_warnings == expected
+
+    def test_dag_warnings_invalid_pool_checks_only_parse_time_value_of_bound_pool(self):
+        params = {"warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"])}
+        with DAG(dag_id="test", schedule=None, params=params) as dag:
+            BaseOperator(task_id="param", pool=dag.param("warehouse_pool"))
+            BaseOperator(task_id="run_type", pool=by_run_type(backfill="backfill_pool", default="etl_pool"))
+        dag.validate()
+
+        dagbag = DagBag(dag_folder="", collect_dags=False, known_pools={"default_pool"})
+        dagbag.bag_dag(dag)
+        assert dagbag.dag_warnings == {
+            DagWarning(
+                "test",
+                DagWarningType.NONEXISTENT_POOL,
+                "Dag 'test' references non-existent pools: ['etl_pool', 'wh_small']",
+            ),
+        }
 
     @conf_vars({("dag_processor", "dag_importer_configs"): json.dumps([f"{__name__}.TextDagImporter"])})
     def test_custom_importer_dags_are_bound_to_their_definition(self, tmp_path):

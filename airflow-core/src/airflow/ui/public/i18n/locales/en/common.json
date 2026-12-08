@@ -466,8 +466,15 @@
     "updatedAt": "Updated at"
   },
   "task": {
+    "boundFieldSource": {
+      "changed": "Changed after it was set: by task_instance_mutation_hook or under an earlier Dag version",
+      "fallback": "Default: the run's value is outside this Dag version's bound",
+      "param": "From param {{param}}",
+      "runType": "By run type"
+    },
     "dependsOnPast": "Depends on Past",
     "documentation": "Task Documentation",
+    "fixedByClusterPolicy": "Fixed by cluster policy",
     "lastInstance": "Last Instance",
     "operator": "Operator",
     "retries": "Retries",

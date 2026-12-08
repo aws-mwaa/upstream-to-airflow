@@ -1544,6 +1544,33 @@ class StructuredLogMessage(BaseModel):
     event: Annotated[str, Field(title="Event")]
 
 
+class Source(str, Enum):
+    PARAM = "param"
+    RUN_TYPE = "run_type"
+    CLUSTER_POLICY = "cluster_policy"
+
+
+class TaskBindingResponse(BaseModel):
+    """
+    A task field whose value each run chooses, with ``dag.param()`` or ``by_run_type()`` (AIP-117).
+
+    ``source`` is ``cluster_policy`` for a bound field that a cluster policy assigned while the Dag was
+    parsed: the field then holds that literal for every run.
+    """
+
+    field: Annotated[str, Field(title="Field")]
+    source: Annotated[Source, Field(title="Source")]
+    param: Annotated[str | None, Field(title="Param")] = None
+    run_types: Annotated[dict[str, Any] | None, Field(title="Run Types")] = None
+    allowed_values: Annotated[list[Any] | None, Field(title="Allowed Values")] = None
+    minimum: Annotated[
+        int | None, Field(description="Set for an integer param bounded by a range.", title="Minimum")
+    ] = None
+    maximum: Annotated[
+        int | None, Field(description="Set for an integer param bounded by a range.", title="Maximum")
+    ] = None
+
+
 class TaskDependencyResponse(BaseModel):
     """
     Task Dependency serializer for responses.
@@ -1562,6 +1589,50 @@ class TaskInletAssetReference(BaseModel):
     task_id: Annotated[str, Field(title="Task Id")]
     created_at: Annotated[datetime, Field(title="Created At")]
     updated_at: Annotated[datetime, Field(title="Updated At")]
+
+
+class FieldModel(str, Enum):
+    POOL = "pool"
+    POOL_SLOTS = "pool_slots"
+    PRIORITY_WEIGHT = "priority_weight"
+    QUEUE = "queue"
+
+
+class Source1(str, Enum):
+    PARAM = "param"
+    RUN_TYPE = "run_type"
+    FALLBACK = "fallback"
+    CLUSTER_POLICY = "cluster_policy"
+    CHANGED = "changed"
+
+
+class TaskInstanceBoundFieldResponse(BaseModel):
+    """
+    Where a task instance's value of a bound field came from (AIP-117).
+
+    Worked out when an endpoint that returns a single task instance reads it. The binding is resolved
+    against the run's conf and run type and the task instance's Dag version, and compared with the
+    stored value. ``source`` is ``param`` or ``run_type`` when the stored value is
+    what the binding gives the run (a ``by_run_type()`` default counts as ``run_type``, a param default
+    as ``param``), ``fallback`` when the run's conf value for the param is outside the bound of the task
+    instance's Dag version so its default applies, ``cluster_policy`` when a cluster policy replaced
+    the binding with a literal, and ``changed`` when the stored value differs from what the binding
+    gives: ``task_instance_mutation_hook`` changed it, or it was written under an earlier Dag version,
+    which cannot be told apart.
+    """
+
+    field: Annotated[FieldModel, Field(title="Field")]
+    source: Annotated[Source1, Field(title="Source")]
+    param: Annotated[
+        str | None, Field(description="The Dag param of a ``dag.param()`` binding, else null.", title="Param")
+    ] = None
+    resolved_value: Annotated[
+        str | int,
+        Field(
+            description="What the binding gives the field now; for ``priority_weight``, the weight after the task's weight rule, which is what the task instance stores.",
+            title="Resolved Value",
+        ),
+    ]
 
 
 class TaskInstanceState(str, Enum):
@@ -3157,6 +3228,13 @@ class TaskInstanceResponse(BaseModel):
             title="Retry At",
         ),
     ] = None
+    bound_fields: Annotated[
+        list[TaskInstanceBoundFieldResponse] | None,
+        Field(
+            description="Where the value of each field the task binds with dag.param() or by_run_type(), or whose binding a cluster policy replaced, came from. Computed only by the two endpoints that get a single task instance: by task id, and by task id and map index. There it is a list, empty for a task without bindings or when the task instance's Dag version cannot be loaded. Null, or left out by an endpoint that drops null fields, in list, batch, clear and patch responses, and in responses of other endpoints that embed a task instance: they do not compute it.",
+            title="Bound Fields",
+        ),
+    ] = None
 
 
 class TaskResponse(BaseModel):
@@ -3190,6 +3268,13 @@ class TaskResponse(BaseModel):
     params: Annotated[dict[str, Any] | None, Field(title="Params")]
     class_ref: Annotated[dict[str, Any] | None, Field(title="Class Ref")]
     is_mapped: Annotated[bool | None, Field(title="Is Mapped")]
+    bindings: Annotated[
+        list[TaskBindingResponse] | None,
+        Field(
+            description="The fields whose value a run chooses, and those a cluster policy fixed instead.",
+            title="Bindings",
+        ),
+    ] = None
     extra_links: Annotated[
         list[str], Field(description="Extract and return extra_links.", title="Extra Links")
     ]

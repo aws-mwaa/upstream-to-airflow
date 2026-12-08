@@ -1466,21 +1466,23 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         :meta private:
         """
         region_index = _resolve_stored_index(map_index, region_index)
-        weight_rule = task.weight_rule
-        if not hasattr(weight_rule, "get_weight"):
-            weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
-        priority_weight = weight_rule.get_weight(
-            TaskInstance(
-                task=task,
-                run_id=run_id,
-                region_index=region_index,
-                region_id=region_id,
-                dag_version_id=dag_version_id,
+        scheduling_values = dag_run.get_scheduling_values(task)
+        if (priority_weight := scheduling_values.get("priority_weight")) is None:
+            weight_rule = task.weight_rule
+            if not hasattr(weight_rule, "get_weight"):
+                weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
+            priority_weight = weight_rule.get_weight(
+                TaskInstance(
+                    task=task,
+                    run_id=run_id,
+                    region_index=region_index,
+                    region_id=region_id,
+                    dag_version_id=dag_version_id,
+                )
             )
-        )
         context_carrier = new_task_run_carrier(dag_run.context_carrier)
 
-        return {
+        mapping = {
             "dag_id": task.dag_id,
             "task_id": task.task_id,
             "run_id": run_id,
@@ -1504,6 +1506,8 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
             "dag_version_id": dag_version_id,
             "context_carrier": context_carrier,
         }
+        mapping.update(scheduling_values)
+        return mapping
 
     @reconstructor
     def init_on_load(self) -> None:
@@ -1675,17 +1679,21 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
 
         :param task: The task object to copy from
         :param pool_override: Use the pool_override instead of task's pool
-        :param dag_run: the DagRun this task instance belongs to, forwarded to the mutation hook so a
-            cluster policy can route on ``dag_run.conf``; ``None`` when no run is available yet
+        :param dag_run: the DagRun this task instance belongs to. The values it gives the task's bound
+            fields are applied, and it is forwarded to the mutation hook so a cluster policy can route
+            on ``dag_run.conf``; ``None`` when no run is available yet
         """
+        scheduling_values = dag_run.get_scheduling_values(task) if dag_run is not None else {}
         self.task = task
         self.queue = task.queue
         self.pool = pool_override or task.pool
         self.pool_slots = task.pool_slots
-        weight_rule = self.task.weight_rule
-        if not hasattr(weight_rule, "get_weight"):
-            weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
-        self.priority_weight = weight_rule.get_weight(self)
+        if (priority_weight := scheduling_values.get("priority_weight")) is None:
+            weight_rule = self.task.weight_rule
+            if not hasattr(weight_rule, "get_weight"):
+                weight_rule = validate_and_load_priority_weight_strategy(weight_rule)
+            priority_weight = weight_rule.get_weight(self)
+        self.priority_weight = priority_weight
         self.run_as_user = task.run_as_user
         # Do not set max_tries to task.retries here because max_tries is a cumulative
         # value that needs to be stored in the db.
@@ -1695,8 +1703,16 @@ class TaskInstance(Base, LoggingMixin, BaseWorkload):
         op_name = getattr(task, "operator_name", None)
         self.custom_operator_name = op_name if isinstance(op_name, str) else ""
         self.is_stub = task.is_stub
+        for field, value in scheduling_values.items():
+            if field != "pool" or not pool_override:
+                setattr(self, field, value)
         # Re-apply cluster policy here so that task default do not overload previous data
         task_instance_mutation_hook(self, dag_run=dag_run)
+
+    def apply_run_scheduling_values(self, task: Operator, dag_run: DagRun) -> None:
+        """Set the values the run gives the task's bound fields (AIP-117); the cluster policy runs after."""
+        for field, value in dag_run.get_scheduling_values(task).items():
+            setattr(self, field, value)
 
     @property
     def key(self) -> TaskInstanceKey:

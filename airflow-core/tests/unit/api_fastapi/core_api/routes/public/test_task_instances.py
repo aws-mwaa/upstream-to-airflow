@@ -42,21 +42,25 @@ from airflow.jobs.job import Job
 from airflow.jobs.triggerer_job_runner import TriggererJobRunner
 from airflow.models import DagModel, DagRun, Log, TaskInstance
 from airflow.models.dag_version import DagVersion
+from airflow.models.dagbag import DBDagBag
 from airflow.models.dagbundle import DagBundleModel
 from airflow.models.dagrun import lock_dag_runs
 from airflow.models.dynamic_region import LOOP_DECISION_REASON_KEY, DynamicRegion
+from airflow.models.pool import Pool
 from airflow.models.renderedtifields import RenderedTaskInstanceFields as RTIF
+from airflow.models.run_scheduling import FALLBACK_EVENT
 from airflow.models.task_state_store import TaskStateStoreModel
 from airflow.models.taskinstance import clear_loop_task_instances, clear_task_instances, uuid7
 from airflow.models.team import Team
 from airflow.models.trigger import Trigger
 from airflow.models.xcom import EXTERNAL_CLEAR_TARGET_XCOM_KEY, XComModel, XComModelV2
-from airflow.sdk import BaseOperator, ExternalClearTarget, TaskGroup, task, task_group
+from airflow.providers.standard.operators.empty import EmptyOperator
+from airflow.sdk import BaseOperator, ExternalClearTarget, Param, TaskGroup, by_run_type, task, task_group
 from airflow.sdk.definitions._internal.loop import create_loop
 from airflow.state.metastore import MetastoreBackend
 from airflow.utils.platform import getuser
 from airflow.utils.state import DagRunState, State, TaskInstanceState
-from airflow.utils.types import DagRunType
+from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 from tests_common.test_utils.api_fastapi import _check_task_instance_note
 from tests_common.test_utils.asserts import assert_queries_count, count_queries
@@ -495,6 +499,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "team_name": None,
             "state_reason": None,
             "retry_at": None,
+            "bound_fields": [],
         }
 
     def test_should_include_state_reason(self, test_client, session):
@@ -615,6 +620,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "team_name": None,
             "state_reason": None,
             "retry_at": None,
+            "bound_fields": [],
             "dag_version": {
                 "id": response_data["dag_version"]["id"],
                 "version_number": expected_version_number,
@@ -715,6 +721,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "team_name": None,
             "state_reason": None,
             "retry_at": None,
+            "bound_fields": [],
         }
 
     def test_should_respond_200_with_task_state_in_removed(self, test_client, session):
@@ -773,6 +780,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "team_name": None,
             "state_reason": None,
             "retry_at": None,
+            "bound_fields": [],
         }
 
     def test_should_respond_200_task_instance_with_rendered(self, test_client, session):
@@ -834,6 +842,7 @@ class TestGetTaskInstance(TestTaskInstanceEndpoint):
             "team_name": None,
             "state_reason": None,
             "retry_at": None,
+            "bound_fields": [],
         }
 
     def test_raises_404_for_nonexistent_task_instance(self, test_client):
@@ -971,6 +980,7 @@ class TestGetMappedTaskInstance(TestTaskInstanceEndpoint):
                 "team_name": None,
                 "state_reason": None,
                 "retry_at": None,
+                "bound_fields": [],
             }
 
     def test_should_respond_401(self, unauthenticated_test_client):
@@ -4877,6 +4887,7 @@ class TestPostClearTaskInstances(TestTaskInstanceEndpoint):
                 "team_name": None,
                 "state_reason": None,
                 "retry_at": None,
+                "bound_fields": None,
                 "try_number": 1,
                 "unixname": getuser(),
             },
@@ -6878,6 +6889,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "team_name": None,
                     "state_reason": None,
                     "retry_at": None,
+                    "bound_fields": None,
                 }
             ],
             "total_entries": 1,
@@ -7151,6 +7163,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                             "team_name": None,
                             "state_reason": None,
                             "retry_at": None,
+                            "bound_fields": None,
                         }
                     ],
                     "total_entries": 1,
@@ -7295,6 +7308,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "team_name": None,
                     "state_reason": None,
                     "retry_at": None,
+                    "bound_fields": None,
                 }
             ],
             "total_entries": 1,
@@ -7364,6 +7378,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                     "team_name": None,
                     "state_reason": None,
                     "retry_at": None,
+                    "bound_fields": None,
                 }
             ],
             "total_entries": 1,
@@ -7480,6 +7495,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                         "team_name": None,
                         "state_reason": None,
                         "retry_at": None,
+                        "bound_fields": None,
                     }
                 ],
                 "total_entries": 1,
@@ -7570,6 +7586,7 @@ class TestPatchTaskInstance(TestTaskInstanceEndpoint):
                 "team_name": None,
                 "state_reason": None,
                 "retry_at": None,
+                "bound_fields": None,
             }
 
             _check_task_instance_note(
@@ -7770,6 +7787,7 @@ class TestPatchTaskInstanceDryRun(TestTaskInstanceEndpoint):
                     "team_name": None,
                     "state_reason": None,
                     "retry_at": None,
+                    "bound_fields": None,
                 }
             ],
             "total_entries": 1,
@@ -8055,6 +8073,7 @@ class TestPatchTaskInstanceDryRun(TestTaskInstanceEndpoint):
                             "team_name": None,
                             "state_reason": None,
                             "retry_at": None,
+                            "bound_fields": None,
                         }
                     ],
                     "total_entries": 1,
@@ -9840,3 +9859,302 @@ class TestPatchTaskGroupDryRun(TestTaskInstanceEndpoint):
     def test_should_respond_403(self, unauthorized_test_client):
         response = unauthorized_test_client.patch(self.ENDPOINT_URL, json={"new_state": "success"})
         assert response.status_code == 403
+
+
+BOUND_DAG_ID = "bound_dag"
+
+
+class TestTaskInstanceBoundFields:
+    @pytest.fixture(autouse=True)
+    def _pools(self, session):
+        clear_db_runs()
+        session.add_all(Pool(pool=name, slots=4, include_deferred=False) for name in ("wh_small", "wh_large"))
+        session.commit()
+        yield
+        clear_db_runs()
+        session.execute(delete(Pool).where(Pool.pool.in_(["wh_small", "wh_large"])))
+        session.execute(delete(Log).where(Log.dag_id == BOUND_DAG_ID))
+        session.commit()
+
+    @staticmethod
+    def _make_dag(dag_maker, session, *, enum=("wh_small", "wh_large"), bundle_version=None, with_plain=True):
+        params = {"warehouse_pool": Param("wh_small", enum=list(enum))}
+        with dag_maker(
+            BOUND_DAG_ID,
+            params=params,
+            default_args={"weight_rule": "absolute"},
+            bundle_version=bundle_version,
+            session=session,
+        ) as dag:
+            EmptyOperator(
+                task_id="bound",
+                pool=dag.param("warehouse_pool"),
+                priority_weight=by_run_type(manual=10, default=5),
+            )
+            fixed = EmptyOperator(task_id="fixed", queue="policy_queue")
+            fixed.policy_fixed_fields = ["queue"]
+            if with_plain:
+                EmptyOperator(task_id="plain")
+            MockOperator.partial(task_id="mapped", pool=dag.param("warehouse_pool")).expand(arg2=[1, 2])
+            with TaskGroup("group"):
+                EmptyOperator(task_id="grouped", pool=dag.param("warehouse_pool"))
+        return dag_maker.serialized_dag
+
+    @staticmethod
+    def _create_run(sdag, session, run_id, conf=None):
+        dag_run = sdag.create_dagrun(
+            run_id=run_id,
+            logical_date=None,
+            run_after=DEFAULT,
+            conf=conf,
+            run_type=DagRunType.MANUAL,
+            triggered_by=DagRunTriggeredByType.TEST,
+            state=DagRunState.RUNNING,
+            session=session,
+        )
+        session.commit()
+        return dag_run
+
+    @staticmethod
+    def _get(test_client, run_id, task_id, map_index=None):
+        url = f"/dags/{BOUND_DAG_ID}/dagRuns/{run_id}/taskInstances/{task_id}"
+        if map_index is not None:
+            url += f"/{map_index}"
+        response = test_client.get(url)
+        assert response.status_code == 200
+        return response.json()["bound_fields"]
+
+    def _clear_on_narrowed_version(self, dag_maker, session):
+        """Write the run under a version allowing wh_large, then clear it onto one that does not."""
+        dag_run = self._create_run(
+            self._make_dag(dag_maker, session, bundle_version="v1"),
+            session,
+            "with_conf",
+            {"warehouse_pool": "wh_large"},
+        )
+        self._make_dag(dag_maker, session, enum=["wh_small"], bundle_version="v2")
+        ti = dag_run.get_task_instance("bound", session=session)
+        ti.state = TaskInstanceState.FAILED
+        session.flush()
+        clear_task_instances([ti], session, run_on_latest_version=True)
+        session.commit()
+
+    @pytest.mark.parametrize(
+        ("task_id", "expected"),
+        [
+            pytest.param(
+                "bound",
+                [
+                    {
+                        "field": "pool",
+                        "source": "param",
+                        "param": "warehouse_pool",
+                        "resolved_value": "wh_large",
+                    },
+                    {"field": "priority_weight", "source": "run_type", "param": None, "resolved_value": 10},
+                ],
+                id="param-from-conf-and-run-type",
+            ),
+            pytest.param(
+                "fixed",
+                [
+                    {
+                        "field": "queue",
+                        "source": "cluster_policy",
+                        "param": None,
+                        "resolved_value": "policy_queue",
+                    }
+                ],
+                id="cluster-policy",
+            ),
+            pytest.param("plain", [], id="unbound"),
+        ],
+    )
+    def test_sources_of_a_run_with_conf(self, test_client, dag_maker, session, task_id, expected):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+        assert self._get(test_client, "with_conf", task_id) == expected
+
+    def test_param_default(self, test_client, dag_maker, session):
+        self._create_run(self._make_dag(dag_maker, session), session, "without_conf")
+        assert self._get(test_client, "without_conf", "bound")[0] == {
+            "field": "pool",
+            "source": "param",
+            "param": "warehouse_pool",
+            "resolved_value": "wh_small",
+        }
+
+    def test_fallback_after_bound_is_narrowed_on_a_newer_version(self, test_client, dag_maker, session):
+        self._clear_on_narrowed_version(dag_maker, session)
+        assert self._get(test_client, "with_conf", "bound")[0] == {
+            "field": "pool",
+            "source": "fallback",
+            "param": "warehouse_pool",
+            "resolved_value": "wh_small",
+        }
+
+    def test_changed_value(self, test_client, dag_maker, session):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+        session.execute(
+            update(TaskInstance)
+            .where(TaskInstance.task_id == "bound")
+            .values(pool="wh_small", priority_weight=3)
+        )
+        session.commit()
+        assert self._get(test_client, "with_conf", "bound") == [
+            {"field": "pool", "source": "changed", "param": "warehouse_pool", "resolved_value": "wh_large"},
+            {"field": "priority_weight", "source": "changed", "param": None, "resolved_value": 10},
+        ]
+
+    def test_mapped_task_instances(self, test_client, dag_maker, session):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+        expected = [
+            {"field": "pool", "source": "param", "param": "warehouse_pool", "resolved_value": "wh_large"}
+        ]
+
+        assert [self._get(test_client, "with_conf", "mapped", map_index=index) for index in (0, 1)] == [
+            expected,
+            expected,
+        ]
+
+    @pytest.mark.parametrize(
+        ("method", "url", "kwargs", "expected_queries"),
+        [
+            pytest.param(
+                "get", "/dags/~/dagRuns/~/taskInstances", {"params": {"task_id": "bound"}}, 4, id="list"
+            ),
+            pytest.param(
+                "post",
+                "/dags/~/dagRuns/~/taskInstances/list",
+                {"json": {"task_ids": ["bound"]}},
+                5,
+                id="batch",
+            ),
+            # The Dag version is loaded once to tell whether the mapped task is in a loop.
+            pytest.param(
+                "get",
+                f"/dags/{BOUND_DAG_ID}/dagRuns/with_conf/taskInstances/mapped/listMapped",
+                {},
+                6,
+                id="list-mapped",
+            ),
+        ],
+    )
+    def test_lists_leave_bound_fields_null(
+        self, test_client, dag_maker, session, method, url, kwargs, expected_queries
+    ):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+
+        with assert_queries_count(expected_queries):
+            response = getattr(test_client, method)(url, **kwargs)
+
+        assert response.status_code == 200
+        task_instances = response.json()["task_instances"]
+        assert task_instances
+        assert all(ti["bound_fields"] is None for ti in task_instances)
+
+    @pytest.mark.parametrize(
+        ("url", "body"),
+        [
+            pytest.param(
+                f"/dags/{BOUND_DAG_ID}/clearTaskInstances",
+                {"dry_run": True, "only_failed": False, "dag_run_id": "with_conf", "task_ids": ["bound"]},
+                id="clear",
+            ),
+            pytest.param(
+                f"/dags/{BOUND_DAG_ID}/dagRuns/with_conf/taskInstances/bound",
+                {"new_state": "success"},
+                id="patch",
+            ),
+            pytest.param(
+                f"/dags/{BOUND_DAG_ID}/dagRuns/with_conf/taskInstances/bound/dry_run",
+                {"new_state": "success"},
+                id="patch-dry-run",
+            ),
+            pytest.param(
+                f"/dags/{BOUND_DAG_ID}/dagRuns/with_conf/taskGroupInstances/group",
+                {"new_state": "success"},
+                id="task-group-patch",
+            ),
+        ],
+    )
+    def test_clear_and_patch_leave_bound_fields_null(self, test_client, dag_maker, session, url, body):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+        method = "post" if url.endswith("clearTaskInstances") else "patch"
+
+        response = getattr(test_client, method)(url, json=body)
+
+        assert response.status_code == 200
+        task_instances = response.json()["task_instances"]
+        assert task_instances
+        assert all(ti["bound_fields"] is None for ti in task_instances)
+
+    def test_sources_follow_the_dag_version_of_each_task_instance(self, test_client, dag_maker, session):
+        dag_run = self._create_run(
+            self._make_dag(dag_maker, session, bundle_version="v1"),
+            session,
+            "with_conf",
+            {"warehouse_pool": "wh_large"},
+        )
+        self._make_dag(dag_maker, session, enum=["wh_small"], bundle_version="v2")
+        assert self._get(test_client, "with_conf", "bound")[0] == {
+            "field": "pool",
+            "source": "param",
+            "param": "warehouse_pool",
+            "resolved_value": "wh_large",
+        }
+
+        ti = dag_run.get_task_instance("bound", session=session)
+        ti.state = TaskInstanceState.FAILED
+        session.flush()
+        clear_task_instances([ti], session, run_on_latest_version=True)
+        session.commit()
+
+        pools = {
+            (task_id, map_index): self._get(test_client, "with_conf", task_id, map_index)[0]
+            for task_id, map_index in [("bound", None), ("mapped", 0), ("mapped", 1)]
+        }
+        assert {key: (pool["source"], pool["resolved_value"]) for key, pool in pools.items()} == {
+            ("bound", None): ("fallback", "wh_small"),
+            ("mapped", 0): ("param", "wh_large"),
+            ("mapped", 1): ("param", "wh_large"),
+        }
+
+    def test_reading_writes_no_log_row(self, test_client, dag_maker, session):
+        self._clear_on_narrowed_version(dag_maker, session)
+        session.execute(delete(Log).where(Log.event == FALLBACK_EVENT))
+        session.commit()
+        logs_before = session.scalar(select(func.count(Log.id)))
+
+        assert self._get(test_client, "with_conf", "bound")[0]["source"] == "fallback"
+
+        assert session.scalar(select(func.count(Log.id))) == logs_before
+
+    def test_task_missing_from_its_dag_version_gives_an_empty_list(self, test_client, dag_maker, session):
+        self._create_run(self._make_dag(dag_maker, session, bundle_version="v1"), session, "with_conf")
+        self._make_dag(dag_maker, session, bundle_version="v2", with_plain=False)
+        latest = DagVersion.get_latest_version(BOUND_DAG_ID, session=session)
+        session.execute(
+            update(TaskInstance)
+            .where(TaskInstance.dag_id == BOUND_DAG_ID, TaskInstance.task_id == "plain")
+            .values(dag_version_id=latest.id)
+        )
+        session.commit()
+
+        assert self._get(test_client, "with_conf", "plain") == []
+
+    @mock.patch.object(DBDagBag, "get_dag", autospec=True, side_effect=ValueError("cannot deserialize"))
+    def test_dag_version_that_cannot_be_loaded_gives_an_empty_list(self, _, test_client, dag_maker, session):
+        self._create_run(
+            self._make_dag(dag_maker, session), session, "with_conf", {"warehouse_pool": "wh_large"}
+        )
+        assert self._get(test_client, "with_conf", "bound") == []

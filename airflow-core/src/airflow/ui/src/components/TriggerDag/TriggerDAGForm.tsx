@@ -30,6 +30,7 @@ import { RadioCardItem, RadioCardRoot } from "src/system-components";
 
 import { useTimezone } from "src/context/timezone";
 import { useDagParams } from "src/queries/useDagParams";
+import { useParamBindingNotes } from "src/queries/useParamBindingNotes";
 import { useParamStore } from "src/queries/useParamStore";
 import { useTogglePause } from "src/queries/useTogglePause";
 import { DATE_FORMAT, DEFAULT_DATETIME_FORMAT, formatDate } from "src/utils/datetimeUtils";
@@ -86,6 +87,7 @@ const TriggerDAGForm = ({
   const [errors, setErrors] = useState<{ conf?: string; date?: unknown }>({});
   const [formError, setFormError] = useState(false);
   const initialParamsDict = useDagParams(dagId, open);
+  const paramNotes = useParamBindingNotes(dagId, open);
   const { data: dagDetails } = useDagServiceGetDagDetails({ dagId }, undefined, { enabled: open });
   const { selectedTimezone } = useTimezone();
   const { conf, initialParamDict, setConf, setInitialParamDict } = useParamStore();
@@ -326,6 +328,7 @@ const TriggerDAGForm = ({
           control={control}
           errors={errors}
           initialParamsDict={initialParamsDict}
+          paramNotes={paramNotes}
           setErrors={setErrors}
           setFormError={setFormError}
         >

@@ -22,7 +22,7 @@ import logging
 import os
 import re
 from collections import defaultdict
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast, overload
@@ -131,6 +131,7 @@ if TYPE_CHECKING:
         TaskInstance as TIDataModel,
     )
     from airflow.models.dag_version import DagVersion
+    from airflow.models.run_scheduling import RunSchedulingResolver
     from airflow.models.task_coordinates import SchedulingTI
     from airflow.sdk import DAG as SDKDAG
     from airflow.serialization.definitions.dag import SerializedDAG
@@ -484,6 +485,9 @@ class DagRun(Base, LoggingMixin):
     # Can be set by manual prefetch, such as attach_dag_versions_to_runs()
     # as an alternative to traversing all current and historical attempts. Maps version_id -> DagVersion.
     _prefetched_dag_version_ids: dict[UUID, DagVersion] | None = None
+
+    # Not persisted.
+    _scheduling_resolvers: dict[UUID | int, RunSchedulingResolver] | None = None
 
     def __init__(
         self,
@@ -1237,6 +1241,37 @@ class DagRun(Base, LoggingMixin):
             else TI.region_id == region_id
         )
         return session.scalars(query).one_or_none()
+
+    def get_scheduling_values(self, task: Operator) -> Mapping[str, Any]:
+        """
+        Return the values this run gives the task's bound fields, where they differ from the task's.
+
+        Empty, without building anything, when the task's Dag version binds no field.
+        """
+        dag = task.dag
+        if dag is None or not getattr(dag, "scheduling_lookup_fields", None):
+            return {}
+        if self._scheduling_resolvers is None:
+            self._scheduling_resolvers = {}
+        # Callers such as a clear onto the latest version deserialize the Dag again for each task
+        # instance, so a stored version is recognised by its id; the resolver keeps its Dag alive,
+        # so id() is not reused while it is cached.
+        key = dag.dag_version_id if dag.dag_version_id is not None else id(dag)
+        if (resolver := self._scheduling_resolvers.get(key)) is None:
+            resolver = self._scheduling_resolvers[key] = self._build_scheduling_resolver(dag)
+        return resolver.get_values(task)
+
+    def _build_scheduling_resolver(self, dag: SerializedDAG) -> RunSchedulingResolver:
+        from airflow.models.run_scheduling import RunSchedulingResolver
+
+        return RunSchedulingResolver(
+            dag=dag,
+            run_type=self.run_type,
+            conf=self.conf,
+            session=object_session(self),
+            run_id=self.run_id,
+            logical_date=self.logical_date,
+        )
 
     def get_dag(self) -> SerializedDAG:
         """
@@ -2500,6 +2535,7 @@ class DagRun(Base, LoggingMixin):
                         region_id=region_id,
                         dag_version_id=dag_version_id,
                     )
+                    ti.apply_run_scheduling_values(task, self)
                     ti_mutation_hook(ti, dag_run=self)
                     if ti.operator:
                         created_counts[ti.operator] += 1
@@ -3283,6 +3319,8 @@ def get_or_create_dagrun(
         triggered_by=triggered_by,
         triggering_user_name=triggering_user_name,
         start_date=start_date or timezone.utcnow(),
+        # A test run does not wait for pool slots, so a bound pool need not exist here.
+        check_bound_pools=False,
         session=session,
     )
     log.info("Created dag run.", dagrun=dr)

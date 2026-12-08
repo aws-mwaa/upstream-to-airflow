@@ -20,16 +20,21 @@ import { Box, Flex, Table } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 import { useOutletContext, useParams } from "react-router-dom";
 
-import { useTaskServiceGetTask } from "openapi/queries";
+import {
+  useTaskInstanceServiceGetMappedTaskInstance,
+  useTaskInstanceServiceGetMappedTaskInstances,
+  useTaskServiceGetTask,
+} from "openapi/queries";
 import type { LightGridTaskInstanceSummary } from "openapi/requests/types.gen";
 
+import { BoundFieldValue } from "src/components/BoundFieldValue";
 import { StateBadge } from "src/components/StateBadge";
 import Time from "src/components/Time";
 
 import { formatNumber, useDurationFormat } from "src/utils";
 
 export const Details = () => {
-  const { dagId = "", taskId = "" } = useParams();
+  const { dagId = "", runId = "", taskId = "" } = useParams();
   const { i18n, t: translate } = useTranslation();
   const { formatElapsed } = useDurationFormat();
 
@@ -38,6 +43,30 @@ export const Details = () => {
   const taskInstance = useOutletContext<LightGridTaskInstanceSummary | undefined>();
 
   const { data: task } = useTaskServiceGetTask({ dagId, taskId }, undefined, { enabled: Boolean(taskId) });
+  // A run can bind pool, pool_slots, queue and priority_weight, so those come from one of its task
+  // instances instead of the serialized task, which holds the value of a run without conf.
+  const { data: mappedTaskInstances } = useTaskInstanceServiceGetMappedTaskInstances(
+    { dagId, dagRunId: runId, limit: 1, orderBy: ["map_index"], taskId },
+    undefined,
+    { enabled: Boolean(runId) && Boolean(taskId) },
+  );
+  const firstTaskInstance = mappedTaskInstances?.task_instances[0];
+  // Only the endpoint that returns a single task instance reports where its bound values came from.
+  const { data: firstTaskInstanceDetails } = useTaskInstanceServiceGetMappedTaskInstance(
+    {
+      dagId,
+      dagRunId: runId,
+      mapIndex: firstTaskInstance?.map_index ?? -1,
+      regionId: firstTaskInstance?.region_id,
+      regionIndex: firstTaskInstance?.region_index,
+      taskId,
+    },
+    undefined,
+    { enabled: firstTaskInstance !== undefined },
+  );
+  // A disabled query still returns a cached entry, and without a first task instance the key is the
+  // one the task instance page uses for map index -1.
+  const boundFields = firstTaskInstance === undefined ? undefined : firstTaskInstanceDetails?.bound_fields;
 
   const childStates = Object.entries(taskInstance?.child_states ?? {});
 
@@ -94,19 +123,47 @@ export const Details = () => {
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.pool")}</Table.Cell>
-            <Table.Cell>{task?.pool}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="pool"
+                value={firstTaskInstance?.pool}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.poolSlots")}</Table.Cell>
-            <Table.Cell>{task?.pool_slots}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="pool_slots"
+                value={firstTaskInstance?.pool_slots}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.queue")}</Table.Cell>
-            <Table.Cell>{task?.queue}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="queue"
+                value={firstTaskInstance?.queue}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.priorityWeight")}</Table.Cell>
-            <Table.Cell>{task?.priority_weight}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="priority_weight"
+                value={firstTaskInstance?.priority_weight}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("task.dependsOnPast")}</Table.Cell>

@@ -26,13 +26,13 @@ import { HiddenInput } from "./HiddenInput";
 const isHidden = (fieldSchema: ParamSchema) => Boolean(fieldSchema.const);
 
 /** Generates a form row */
-export const Row = ({ name, namespace = "default", onUpdate }: FlexibleFormElementProps) => {
+export const Row = ({ name, namespace = "default", notes, onUpdate }: FlexibleFormElementProps) => {
   const { paramsDict } = useParamStore(namespace);
   const param = paramsDict[name] ?? paramPlaceholder;
 
   return isHidden(param.schema) ? (
     <HiddenInput name={name} namespace={namespace} onUpdate={onUpdate} />
   ) : (
-    <FieldRow name={name} namespace={namespace} onUpdate={onUpdate} />
+    <FieldRow name={name} namespace={namespace} notes={notes} onUpdate={onUpdate} />
   );
 };

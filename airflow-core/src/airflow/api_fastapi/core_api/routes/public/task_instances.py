@@ -116,6 +116,9 @@ from airflow.api_fastapi.core_api.services.public.task_coordinates import (
     task_coordinate_response,
     task_coordinate_responses,
 )
+from airflow.api_fastapi.core_api.services.public.task_instance_bound_fields import (
+    build_task_instance_response,
+)
 from airflow.api_fastapi.core_api.services.public.task_instances import (
     BulkTaskInstanceService,
     DependentClear,
@@ -203,7 +206,7 @@ def get_task_instance(
         )
     load_legacy_rendered_fields([task_instance], session=session)
 
-    return task_coordinate_response(TaskInstanceResponse, task_instance, resolver)
+    return build_task_instance_response(task_instance, resolver)
 
 
 @task_instances_router.get(
@@ -554,7 +557,7 @@ def get_mapped_task_instance(
         )
 
     load_legacy_rendered_fields([task_instance], session=session)
-    return task_coordinate_response(TaskInstanceResponse, task_instance, resolver)
+    return build_task_instance_response(task_instance, resolver)
 
 
 @task_instances_router.get(

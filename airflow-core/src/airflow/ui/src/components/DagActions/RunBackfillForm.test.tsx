@@ -59,6 +59,7 @@ vi.mock("openapi/queries", () => ({
   useBackfillServiceListBackfillsUi: vi.fn(() => ({ data: undefined })),
   useDagRunServiceGetDagRuns: vi.fn(() => ({ data: undefined })),
   useDagServiceGetDagDetails: vi.fn(() => ({ data: undefined })),
+  useTaskServiceGetTasks: vi.fn(() => ({ data: undefined })),
 }));
 
 vi.mock("src/queries/useCreateBackfillDryRun", () => ({
@@ -124,6 +125,10 @@ const baseDag = {
 const { useDagServiceGetDagDetails } = await import("openapi/queries");
 const { useCreateBackfillDryRun } = await import("src/queries/useCreateBackfillDryRun");
 const { useCreateBackfill } = await import("src/queries/useCreateBackfill");
+const { useParamStore } = await import("src/queries/useParamStore");
+
+const getDryRunConf = () =>
+  vi.mocked(useCreateBackfillDryRun).mock.lastCall?.[0].requestBody.requestBody.dag_run_conf;
 
 describe("RunBackfillForm", () => {
   beforeEach(() => {
@@ -190,6 +195,17 @@ describe("RunBackfillForm", () => {
     });
     fireEvent.click(screen.getByText("pausedDag.keepPaused"));
     await waitFor(() => expect(resetErrorMock).toHaveBeenCalledOnce());
+  });
+
+  it("previews the backfill with the conf it will be created with", async () => {
+    vi.mocked(useParamStore).mockReturnValue({ conf: '{"warehouse_pool":"wh_large"}' } as ReturnType<
+      typeof useParamStore
+    >);
+    render(<RunBackfillForm dag={baseDag as never} onClose={vi.fn()} />, { wrapper: Wrapper });
+
+    expect(getDryRunConf()).toBeNull();
+    fireEvent.click(screen.getByText("Override parameters on existing runs"));
+    await waitFor(() => expect(getDryRunConf()).toEqual({ warehouse_pool: "wh_large" }));
   });
 
   it("does not submit or unpause while the Dag is being refreshed", () => {

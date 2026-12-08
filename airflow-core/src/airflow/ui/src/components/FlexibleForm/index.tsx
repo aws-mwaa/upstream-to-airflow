@@ -20,6 +20,7 @@
 export type FlexibleFormElementProps = {
   readonly name: string;
   readonly namespace?: string;
+  readonly notes?: Array<string>;
   readonly onUpdate: (value?: string, error?: unknown) => void;
 };
 

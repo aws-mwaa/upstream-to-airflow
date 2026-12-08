@@ -28,7 +28,7 @@ import pytest
 import airflow.cli.commands.backfill_command
 from airflow._shared.timezones import timezone
 from airflow.cli import cli_parser
-from airflow.models.backfill import ReprocessBehavior
+from airflow.models.backfill import InvalidBackfillConf, ReprocessBehavior
 
 from tests_common.test_utils.config import conf_vars
 from tests_common.test_utils.db import clear_db_backfills, clear_db_dags, clear_db_runs, parse_and_sync_to_db
@@ -38,6 +38,15 @@ if pendulum.__version__.startswith("3"):
     DEFAULT_DATE_REPR = DEFAULT_DATE.isoformat(sep=" ")
 else:
     DEFAULT_DATE_REPR = DEFAULT_DATE.isoformat()
+
+REJECTED_POOL = "pool='x' cannot be used for task 'hi' in this run"
+
+
+def _reject_when_iterated(**kwargs):
+    # _do_dry_run is a generator, so it raises only once its runs are read.
+    raise InvalidBackfillConf(REJECTED_POOL)
+    yield
+
 
 # TODO: Check if tests needs side effects - locally there's missing DAG
 
@@ -166,6 +175,7 @@ class TestCliBackfill:
             reverse=reverse,
             reprocess_behavior=ReprocessBehavior.NONE,
             dag_run_conf=None,
+            run_on_latest_version=True,
             session=mock.ANY,
         )
 
@@ -299,6 +309,7 @@ class TestCliBackfill:
             reverse=False,
             reprocess_behavior=ReprocessBehavior.FAILED,
             dag_run_conf={"key": "val"},
+            run_on_latest_version=True,
             session=mock.ANY,
         )
 
@@ -321,3 +332,33 @@ class TestCliBackfill:
         with pytest.raises(SystemExit) as exc_info:
             airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
         assert exc_info.value.code == 1
+
+    @mock.patch(
+        "airflow.cli.commands.backfill_command._do_dry_run",
+        autospec=True,
+        side_effect=_reject_when_iterated,
+    )
+    @mock.patch(
+        "airflow.cli.commands.backfill_command._create_backfill",
+        autospec=True,
+        side_effect=InvalidBackfillConf(REJECTED_POOL),
+    )
+    @pytest.mark.parametrize("extra_args", [[], ["--dry-run"]], ids=["create", "dry-run"])
+    def test_backfill_rejected_bound_value_prints_error(self, mock_create, mock_dry_run, extra_args, capsys):
+        """A rejected bound value exits with code 1 and prints the reason, no traceback."""
+        args = [
+            "backfill",
+            "create",
+            "--dag-id",
+            "example_bash_operator",
+            "--from-date",
+            DEFAULT_DATE.isoformat(),
+            "--to-date",
+            DEFAULT_DATE.isoformat(),
+            *extra_args,
+        ]
+        with pytest.raises(SystemExit) as exc_info:
+            airflow.cli.commands.backfill_command.create_backfill(self.parser.parse_args(args))
+        assert exc_info.value.code == 1
+        assert f"Error: {REJECTED_POOL}" in capsys.readouterr().out
+        assert (mock_dry_run if extra_args else mock_create).call_count == 1

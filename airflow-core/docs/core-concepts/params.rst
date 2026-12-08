@@ -470,6 +470,109 @@ Finally the fourth section shows advanced form elements.
     ``description_html`` is now superseded with the attribute ``description_md``. ``description_html`` is not supported anymore.
     Custom form elements using the attribute ``custom_html_form`` was deprecated in version 2.8.0 and support was removed in 3.0.0.
 
+.. _concepts:params-scheduling-fields:
+
+Params that set where and how tasks run
+---------------------------------------
+
+A task's ``pool``, ``pool_slots``, ``priority_weight`` and ``queue`` can be bound to a Dag param with
+``dag.param()``, or to the run type with ``airflow.sdk.by_run_type()``. Whoever triggers a run then picks
+among the values the Dag author listed, and backfills can get their own values without anyone passing one.
+
+.. code-block:: python
+
+    from airflow.sdk import DAG, Param, by_run_type
+
+    with DAG(
+        "regional_sync",
+        params={"warehouse_pool": Param("wh_small", enum=["wh_small", "wh_large"])},
+    ) as dag:
+        dag.default_args["pool"] = dag.param("warehouse_pool")  # tasks created after this line
+        load = LoadOperator(task_id="load")
+        merge = MergeOperator(task_id="merge", pool=by_run_type(backfill="backfill_pool", default="etl_pool"))
+
+In a ``@dag`` function the arguments are already param references, so the bound goes on the argument:
+
+.. code-block:: python
+
+    @dag(schedule="@daily")
+    def nightly_sync(warehouse_pool=Param("wh_small", enum=["wh_small", "wh_large"])):
+        LoadOperator(task_id="load", pool=warehouse_pool)
+
+Bindings work in task arguments, ``@task(...)``, ``.partial()``, TaskGroup ``default_args`` and Dag
+``default_args``. ``dag.param()`` needs the Dag object, so set it in ``dag.default_args`` inside the ``with``
+block instead of the ``default_args`` passed to ``DAG(...)``; ``by_run_type()`` works in both. A binding cannot
+be passed to ``.expand()`` or ``.expand_kwargs()``.
+
+The Dag processor rejects a Dag whose binding has no bound or no default:
+
+- the param of a bound ``pool`` or ``queue`` needs a top-level ``enum`` or ``const`` of strings;
+- the param of a bound ``pool_slots`` or ``priority_weight`` needs a top-level ``enum`` of integers, or type
+  ``integer`` with ``minimum`` and ``maximum``;
+- the param needs a default that fits its schema and the field: it is the value of scheduled runs and of runs without
+  conf;
+- ``by_run_type()`` takes the run types ``backfill``, ``scheduled``, ``manual``, ``operator_triggered``,
+  ``asset_triggered`` and ``asset_materialization``, and needs ``default=``;
+- a Dag that binds ``priority_weight`` cannot use a custom weight strategy on any task;
+- every queue of a bound ``queue`` must route to the same coordinator as the default queue under
+  ``[sdk] queue_to_coordinator``.
+
+While the Dag is parsed, reading ``task.pool`` gives the default, so cluster policies and Dag code see a plain
+value.
+
+In a task run by a worker, a bound ``queue`` reads as the task instance's queue. A bound ``pool``, ``pool_slots``
+and ``priority_weight`` read as the param's default or ``by_run_type()``'s ``default``, whatever the run's conf or
+run type, and never as a binding object. The run's values of those three are stored on the task instance, where
+the scheduler uses them and the UI and REST API show them; task code cannot read them. ``dag.test()`` runs tasks
+without this step, so there a bound ``queue`` also reads as the default.
+
+These fields are not templated, and ``dag.param()`` on them differs from ``{{ params.x }}`` or ``dag.param()`` on a
+templated field:
+
+- The scheduler writes the value into the task instance whenever it writes the task instance's fields: at creation,
+  mapped expansion, clear and retry. The task instance API and the UI show the value the task instance got.
+- The value comes from the run's Dag-level params after its conf is merged and validated. A task-level
+  ``params={...}`` does not change it, and with ``[core] dag_run_conf_overrides_params = False`` every run gets the
+  defaults.
+- The value is resolved against the Dag version the task instance is written from. When a newer version narrows the
+  bound and a task instance of an older run is cleared onto it, a conf value outside the new bound gives the task
+  instance that version's default, and an audit log event ``bound value fallback`` records the field, the param, the
+  value used and the reason. A templated field still renders the conf value.
+- A bound ``priority_weight`` is the task's declared weight, and its ``weight_rule`` applies as usual.
+
+The two REST API endpoints that return a single task instance (by task ID, and by task ID and map index) return
+``bound_fields``: one entry for each field the task binds, and for each field whose binding a cluster policy
+replaced, with ``field``, ``source``, ``param`` and ``resolved_value``. The API server works it out when the task
+instance is read: it resolves the binding against the run's conf, the run's type and the task instance's Dag
+version, then compares the result with the value stored on the task instance. Nothing extra is stored, and reading
+writes no audit log event. List, batch, clear and patch responses, and other endpoints that embed a task instance,
+do not work it out and return ``bound_fields`` as ``null``; get the task instance on its own to see where a value
+came from.
+``source`` is one of:
+
+- ``param``: the value is what the Dag param gives this run, either the conf value or the param's default.
+  ``param`` names the param.
+- ``run_type``: the value is what ``by_run_type()`` gives this run's type, or its ``default``.
+- ``fallback``: the run's conf value is outside the param's bound in the task instance's Dag version, so that
+  version's default was used. The ``bound value fallback`` audit log event has the details.
+- ``cluster_policy``: a ``task_policy`` or ``dag_policy`` replaced the binding with a literal while the Dag was
+  parsed.
+- ``changed``: the stored value differs from what the binding gives now. Either ``task_instance_mutation_hook``
+  changed it, or it was written under an earlier Dag version (unfinished task instances that move to a new version
+  of a bundle without versions keep their values). The two cases cannot be told apart.
+
+``resolved_value`` is what the binding gives now. For ``priority_weight`` it is the weight after the task's weight
+rule, which is what the task instance stores; for a ``priority_weight`` that a cluster policy fixed on a task with
+a custom weight strategy it is the stored weight, because the API server cannot compute a custom strategy. From
+the two single task instance endpoints the list is empty for a task without bindings and when the task instance's
+Dag version cannot be loaded.
+
+The trigger form shows a bound param like any other, with a note of what it sets, such as "Sets ``pool`` for 18
+tasks". The task and task instance pages show which fields are bound and to what. Under each bound value, the task
+instance page also notes where the value of the latest try came from, such as "From param warehouse_pool" or
+"Fixed by cluster policy"; the mapped task instance page shows the note of the first mapped task instance. A run
+whose bound value names a pool that cannot be used is rejected; see :ref:`concepts:pool-per-run`.
+
 Disabling Runtime Param Modification
 ------------------------------------
 

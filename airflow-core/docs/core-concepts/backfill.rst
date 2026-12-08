@@ -37,6 +37,10 @@ CLI and REST API values are:
 
 If the latest run is still running or is queued, we do not create another run, no matter the chosen reprocessing behavior.
 
+With ``failed`` or ``completed``, an existing run of a Dag that binds ``pool``, ``pool_slots``, ``priority_weight`` or
+``queue`` is first checked as the backfill run it would become. A run that fails the check is left unchanged and
+listed in the backfill with the reason ``invalid for backfill``; see :ref:`concepts:params-scheduling-fields`.
+
 Concurrency control
 -------------------
 

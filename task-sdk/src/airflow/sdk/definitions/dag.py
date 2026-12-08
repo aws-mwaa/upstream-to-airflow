@@ -49,6 +49,14 @@ from airflow.sdk.definitions._internal.types import NOTSET, ArgNotSet, is_arg_se
 from airflow.sdk.definitions.asset import AssetAll, BaseAsset
 from airflow.sdk.definitions.context import Context
 from airflow.sdk.definitions.deadline import DeadlineAlert
+from airflow.sdk.definitions.lookup import (
+    LOOKUP_FIELDS,
+    as_lookup,
+    is_builtin_weight_rule,
+    replace_lookups_with_plain_values,
+    split_lookup,
+    validate_lookup_fields,
+)
 from airflow.sdk.definitions.param import DagParam, ParamsDict
 from airflow.sdk.definitions.timetables.assets import AssetTriggeredTimetable
 from airflow.sdk.definitions.timetables.simple import ContinuousTimetable, NullTimetable, OnceTimetable
@@ -791,10 +799,83 @@ class DAG:
         self.timetable.validate()
         self.validate_setup_teardown()
         check_expansions_over_loop_tasks(self)
+        self.validate_scheduling_lookups()
 
         # We validate owner links on set, but since it's a dict it could be mutated without calling the
         # setter. Validate again here
         self._validate_owner_links(None, self.owner_links)
+
+    def validate_scheduling_lookups(self):
+        """
+        Check the ``dag.param()`` and ``by_run_type()`` bindings of the tasks' scheduling fields.
+
+        ``dag.param(name, default)`` can change a param's default after a task read it, so the
+        plain field values are set again here, before cluster policies see them.
+
+        :meta private:
+        """
+        groups = self.task_group.get_task_group_dict().values()
+        for group in groups:
+            # While parsing, a mapped task takes only the BaseOperator arguments of these, so the
+            # others are checked here instead of when the task is created.
+            validate_lookup_fields(group.default_args, group.group_id, owner="TaskGroup")
+        for task in self.tasks:
+            lookups = task.scheduling_lookups
+            plain_values = task._lookup_plain_values
+            for field in LOOKUP_FIELDS:
+                current = getattr(task, field)
+                # Assigned after the task was created, for example ``task.pool = dag.param("x")``.
+                lookup, _ = split_lookup(field, current, task.task_id)
+                if lookup is not None:
+                    lookups[field] = lookup
+                elif field in lookups and current not in (
+                    plain_values.get(field),
+                    lookups[field].get_parse_time_value(field, self),
+                ):
+                    # A literal assigned after the binding replaces it, as with any other argument.
+                    del lookups[field]
+            for field, lookup in lookups.items():
+                lookup.validate_for(field, task.task_id, self)
+                plain_values[field] = value = lookup.get_parse_time_value(field, self)
+                setattr(task, field, value)
+        # Every task has taken its bindings by now; code that reads default_args later, such as an
+        # operator on a worker, gets plain values instead of a binding object.
+        replace_lookups_with_plain_values(self.default_args, self)
+        for group in groups:
+            replace_lookups_with_plain_values(group.default_args, self)
+        self.validate_bound_weight_rules()
+
+    def validate_bound_weight_rules(self) -> None:
+        """
+        Reject a bound ``priority_weight`` in a Dag where a task uses a custom weight strategy.
+
+        Run again after cluster policies, which can change a task's ``weight_rule``.
+
+        :meta private:
+        """
+        if weighted := next((t for t in self.tasks if "priority_weight" in t.scheduling_lookups), None):
+            if custom := next((t for t in self.tasks if not is_builtin_weight_rule(t.weight_rule)), None):
+                raise ValueError(
+                    f"Task {weighted.task_id!r} binds priority_weight, but task {custom.task_id!r} uses the "
+                    f"custom weight strategy {custom.weight_rule!r}, which reads the serialized task and would "
+                    "not see the run's value; use a literal priority_weight or the absolute, downstream or "
+                    "upstream weight_rule"
+                )
+
+    def get_plain_scheduling_default_args(self) -> dict[str, Any]:
+        """
+        Return the parse-time value of each ``dag.param()`` or ``by_run_type()`` in ``default_args``.
+
+        The serialized Dag stores these instead of the object: a ``DagParam`` has no serializer, and
+        its ``str(obj)`` holds a memory address, which would give a new Dag version on every parse.
+
+        :meta private:
+        """
+        return {
+            field: lookup.get_parse_time_value(field, self)
+            for field in LOOKUP_FIELDS
+            if (lookup := as_lookup(self.default_args.get(field))) is not None
+        }
 
     def validate_setup_teardown(self):
         """
@@ -1564,6 +1645,7 @@ def _run_task(
                 region_id=ti.region_id,
                 region_index=ti.region_index,
                 dag_version_id=UUID(str(ti.dag_version_id)),
+                queue=ti.queue,
             )
 
             taskrun_result = run_task_in_process(ti=task_sdk_ti, task=task)

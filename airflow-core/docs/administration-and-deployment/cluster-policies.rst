@@ -200,6 +200,28 @@ Here's an example of re-routing tasks that are on their second (or greater) retr
 
 Note that since priority weight is determined dynamically using weight rules, you cannot alter the ``priority_weight`` of a task instance within the mutation hook.
 
+Policies and bound fields
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A task's ``pool``, ``pool_slots``, ``priority_weight`` and ``queue`` can be bound to a Dag param or to the run type
+(see :ref:`concepts:params-scheduling-fields`), so that each run gets its own value:
+
+- ``task_policy`` and ``dag_policy`` run while the Dag is parsed, when no run exists, so reading a bound field
+  gives its default.
+- A ``task_policy`` or ``dag_policy`` that assigns a bound field replaces the binding: the field holds the policy's
+  value for every run, and the task and task instance pages show it as fixed by cluster policy. Any assignment
+  through the task attribute (``task.pool = ...``) counts, also one of the value the field already has. A policy
+  that only reads the field keeps the binding.
+- For a mapped task, a write to ``task.partial_kwargs`` (an item, or the whole dict) also replaces the binding
+  when it changes the field's value or adds or removes its key. A write of the value the field already has is not
+  detected there and keeps the binding, so assign the task attribute to fix a field whatever its value.
+- A policy cannot assign a binding: setting a field to ``dag.param()`` or ``by_run_type()`` is an import error.
+- ``task_instance_mutation_hook`` runs after the bound value is written, on every path that writes a task
+  instance's fields, so it sees the run's value and can change it.
+- The endpoints that return a single task instance report where each of these values came from in
+  ``bound_fields``: ``cluster_policy`` for a field a policy fixed, and ``changed`` for a value that
+  ``task_instance_mutation_hook`` changed.
+
 
 Metadata Engine Hooks
 ---------------------

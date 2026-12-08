@@ -22,10 +22,11 @@ import { Box, Flex, Heading, HStack, Table } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 import { useParams, useSearchParams } from "react-router-dom";
 
-import { useTaskInstanceServiceGetTaskInstanceTryDetails } from "openapi/queries";
+import { useTaskInstanceServiceGetTaskInstanceTryDetails, useTaskServiceGetTask } from "openapi/queries";
 
 import { ClipboardRoot, ClipboardIconButton } from "src/system-components";
 
+import { BoundFieldValue } from "src/components/BoundFieldValue";
 import { DagVersionDetails } from "src/components/DagVersionDetails";
 import RenderedJsonField from "src/components/RenderedJsonField";
 import { StateBadge } from "src/components/StateBadge";
@@ -90,6 +91,17 @@ export const Details = () => {
     },
   );
   const tryInstance = historical ? historicalTaskInstance : liveTry;
+  const { data: task } = useTaskServiceGetTask(
+    { dagId, taskId, versionNumber: tryInstance?.dag_version?.version_number },
+    undefined,
+    { enabled: Boolean(taskId) && tryInstance !== undefined },
+  );
+
+  // The live task instance reports where its bound values came from; an earlier try's values may differ.
+  const boundFields =
+    !historical && tryInstance?.try_number === taskInstance?.try_number
+      ? taskInstance?.bound_fields
+      : undefined;
 
   const renderValue = (value: unknown): ReactNode => {
     if (value === null || value === undefined || value === "") {
@@ -294,15 +306,47 @@ export const Details = () => {
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.pool")}</Table.Cell>
-            <Table.Cell>{tryInstance?.pool}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="pool"
+                value={tryInstance?.pool}
+              />
+            </Table.Cell>
+          </Table.Row>
+          <Table.Row>
+            <Table.Cell>{translate("taskInstance.poolSlots")}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="pool_slots"
+                value={tryInstance?.pool_slots}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.queue")}</Table.Cell>
-            <Table.Cell>{tryInstance?.queue}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="queue"
+                value={tryInstance?.queue}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.priorityWeight")}</Table.Cell>
-            <Table.Cell>{tryInstance?.priority_weight}</Table.Cell>
+            <Table.Cell>
+              <BoundFieldValue
+                bindings={task?.bindings}
+                boundFields={boundFields}
+                field="priority_weight"
+                value={tryInstance?.priority_weight}
+              />
+            </Table.Cell>
           </Table.Row>
           <Table.Row>
             <Table.Cell>{translate("taskInstance.executor")}</Table.Cell>

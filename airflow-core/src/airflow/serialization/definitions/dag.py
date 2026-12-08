@@ -49,6 +49,7 @@ from airflow.models.dagbundle import DagBundleModel
 from airflow.models.dagrun import DagRun
 from airflow.models.deadline import Deadline
 from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel
+from airflow.models.run_scheduling import validate_run_scheduling
 from airflow.models.task_coordinates import public_map_index_expression
 from airflow.models.tasklog import LogTemplate
 from airflow.serialization.decoders import (
@@ -302,6 +303,11 @@ class SerializedDAG:
             isinstance(group, SerializedLoopTaskGroup)
             for group in self.task_group.get_task_group_dict().values()
         )
+
+    @functools.cached_property
+    def scheduling_lookup_fields(self) -> frozenset[str]:
+        """The fields some task of this Dag version binds with ``dag.param()`` or ``by_run_type()``."""
+        return frozenset(field for task in self.tasks for field in task.scheduling_lookups)
 
     def has_task(self, task_id: str) -> bool:
         return task_id in self.task_dict
@@ -633,6 +639,7 @@ class SerializedDAG:
         partition_date: datetime.datetime | None = None,
         note: str | None = None,
         dag_version: DagVersion | None = None,
+        check_bound_pools: bool = True,
         session: Session = NEW_SESSION,
     ) -> DagRun:
         """
@@ -647,6 +654,8 @@ class SerializedDAG:
         :param start_date: the date this dag run should be evaluated
         :param creating_job_id: ID of the job creating this DagRun
         :param backfill_id: ID of the backfill run if one exists
+        :param check_bound_pools: whether a pool bound with ``dag.param()`` or ``by_run_type()`` must
+            exist and be usable by the Dag's team
         :param session: Unused. Only added in compatibility with database isolation mode
         :return: The created DAG run.
 
@@ -723,6 +732,9 @@ class SerializedDAG:
 
         copied_params = params_dag.params.deep_merge(conf)
         copied_params.validate()
+        validate_run_scheduling(
+            params_dag, run_type=run_type, conf=conf, session=session, check_pools=check_bound_pools
+        )
         orm_dagrun = _create_orm_dagrun(
             dag=self,
             run_id=run_id,

@@ -57,6 +57,7 @@ vi.mock("src/queries/useDagParams", () => ({
 }));
 
 const togglePauseMock = vi.hoisted(() => vi.fn());
+const useTasksMock = vi.hoisted(() => vi.fn());
 
 vi.mock("src/queries/useTogglePause", () => ({
   useTogglePause: () => ({
@@ -83,6 +84,7 @@ vi.mock("openapi/queries", async (importOriginal) => {
       isFetching: false,
       isSuccess: true,
     })),
+    useTaskServiceGetTasks: useTasksMock,
   };
 });
 
@@ -115,6 +117,7 @@ describe("TriggerDAGForm", () => {
   beforeEach(() => {
     useDagParamsMock.mockReturnValue(dagParams);
     togglePauseMock.mockClear();
+    useTasksMock.mockReturnValue({ data: { tasks: [] } });
   });
 
   it.each([
@@ -435,5 +438,27 @@ describe("TriggerDAGForm", () => {
       ),
     );
     expect(screen.queryByTestId("recent-config-select")).not.toBeInTheDocument();
+  });
+
+  it("notes under a param which task fields it sets", async () => {
+    useTasksMock.mockReturnValue({
+      data: { tasks: [{ bindings: [{ field: "pool", param: "message", source: "param" }] }] },
+    });
+
+    render(
+      <TriggerDAGForm
+        dagId="bound_dag"
+        error={undefined}
+        hasSchedule={false}
+        isPartitioned={false}
+        isPaused={false}
+        isPending={false}
+        onSubmitTrigger={vi.fn()}
+        open
+      />,
+      { wrapper: Wrapper },
+    );
+
+    expect(await screen.findByText("flexibleForm.bindingNote")).toBeInTheDocument();
   });
 });

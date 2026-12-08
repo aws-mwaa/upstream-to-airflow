@@ -42,7 +42,7 @@ from airflow.models.dag import DAG
 from airflow.models.dagbundle import DagBundleModel
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.python import PythonOperator
-from airflow.sdk import CronPartitionTimetable
+from airflow.sdk import CronPartitionTimetable, by_run_type
 from airflow.utils.session import provide_session
 from airflow.utils.state import DagRunState, DagSchedulingState
 from airflow.utils.types import DagRunType
@@ -1166,6 +1166,21 @@ class TestCreateBackfill(TestBackfillEndpoint):
         assert key in detail
         assert session.scalar(select(func.count()).select_from(Backfill)) == 0
 
+    @pytest.mark.parametrize("url", ["/backfills", "/backfills/dry_run"])
+    def test_create_backfill_rejects_unknown_bound_pool(self, session, dag_maker, test_client, url):
+        with dag_maker(session=session, dag_id="TEST_DAG_BOUND_POOL", schedule="0 * * * *") as dag:
+            EmptyOperator(task_id="mytask", pool=by_run_type(backfill="missing_pool", default="default_pool"))
+        session.commit()
+        data = {
+            "dag_id": dag.dag_id,
+            "from_date": to_iso(pendulum.parse("2024-01-01")),
+            "to_date": to_iso(pendulum.parse("2024-01-02")),
+        }
+        response = test_client.post(url, json=data)
+        assert response.status_code == 422
+        assert "pool='missing_pool' cannot be used for task 'mytask'" in str(response.json()["detail"])
+        assert session.scalar(select(func.count()).select_from(Backfill)) == 0
+
 
 class TestCreateBackfillDryRun(TestBackfillEndpoint):
     def test_create_backfill_dry_run_database_locked(self, session, dag_maker, test_client):
@@ -1423,6 +1438,27 @@ class TestCreateBackfillDryRun(TestBackfillEndpoint):
                     response.json().get("detail")
                     == "Dag has tasks for which depends_on_past=True. You must set reprocess behavior to reprocess completed or reprocess failed."
                 )
+
+    @pytest.mark.parametrize(("requested", "expected"), [(None, True), (False, False)])
+    @mock.patch("airflow.api_fastapi.core_api.routes.public.backfills._do_dry_run", autospec=True)
+    def test_dry_run_checks_the_dag_version_create_would_use(
+        self, mock_dry_run, requested, expected, session, dag_maker, test_client
+    ):
+        mock_dry_run.return_value = iter([])
+        with dag_maker(session=session, dag_id="TEST_DAG_DRY_RUN_VERSION", schedule="@daily"):
+            EmptyOperator(task_id="mytask")
+        session.commit()
+
+        data = {
+            "dag_id": "TEST_DAG_DRY_RUN_VERSION",
+            "from_date": "2026-02-18T00:00:00+00:00",
+            "to_date": "2026-02-19T00:00:00+00:00",
+            "reprocess_behavior": "completed",
+            "run_on_latest_version": requested,
+        }
+        response = test_client.post(url="/backfills/dry_run", json=data)
+        assert response.status_code == 200
+        assert mock_dry_run.call_args.kwargs["run_on_latest_version"] is expected
 
 
 class TestCreateBackfillPartitioned(TestBackfillEndpoint):

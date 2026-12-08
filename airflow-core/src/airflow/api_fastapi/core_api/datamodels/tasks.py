@@ -20,9 +20,9 @@ from __future__ import annotations
 import inspect
 from collections import abc
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import computed_field, field_validator, model_validator
+from pydantic import Field, computed_field, field_validator, model_validator
 
 from airflow._shared.module_loading import qualname
 from airflow.api_fastapi.common.types import TimeDeltaWithValidation
@@ -50,6 +50,45 @@ def _get_class_ref(obj) -> dict[str, str | None]:
         "module_path": module_path,
         "class_name": class_name,
     }
+
+
+class TaskBindingResponse(BaseModel):
+    """
+    A task field whose value each run chooses, with ``dag.param()`` or ``by_run_type()`` (AIP-117).
+
+    ``source`` is ``cluster_policy`` for a bound field that a cluster policy assigned while the Dag was
+    parsed: the field then holds that literal for every run.
+    """
+
+    field: str
+    source: Literal["param", "run_type", "cluster_policy"]
+    param: str | None = None
+    run_types: dict[str, Any] | None = None
+    allowed_values: list[Any] = Field(default_factory=list)
+    minimum: int | None = Field(default=None, description="Set for an integer param bounded by a range.")
+    maximum: int | None = Field(default=None, description="Set for an integer param bounded by a range.")
+
+
+def _get_bindings(task) -> list[dict[str, Any]]:
+    bindings: list[dict[str, Any]] = []
+    for field, lookup in sorted(task.scheduling_lookups.items()):
+        kind, arg = lookup.sources[0]
+        binding: dict[str, Any] = {"field": field, "source": kind}
+        if kind == "param":
+            binding["param"] = arg
+            schema = task.dag.params.get_param(arg).schema if task.dag and arg in task.dag.params else {}
+            if "enum" not in schema and "minimum" in schema and "maximum" in schema:
+                binding.update(minimum=schema["minimum"], maximum=schema["maximum"])
+                bindings.append(binding)
+                continue
+        else:
+            binding["run_types"] = {**arg, "default": lookup.default}
+        binding["allowed_values"] = lookup.get_possible_values(field, task.dag) if task.dag else []
+        bindings.append(binding)
+    bindings.extend(
+        {"field": field, "source": "cluster_policy"} for field in sorted(task.policy_fixed_fields)
+    )
+    return bindings
 
 
 class TaskResponse(BaseModel):
@@ -81,11 +120,17 @@ class TaskResponse(BaseModel):
     params: abc.MutableMapping | None
     class_ref: dict | None
     is_mapped: bool | None
+    bindings: list[TaskBindingResponse] = Field(
+        default_factory=list,
+        description="The fields whose value a run chooses, and those a cluster policy fixed instead.",
+    )
 
     @model_validator(mode="before")
     @classmethod
     def validate_model(cls, task: Any) -> Any:
-        task.__dict__.update({"class_ref": _get_class_ref(task), "is_mapped": task.is_mapped})
+        task.__dict__.update(
+            {"class_ref": _get_class_ref(task), "is_mapped": task.is_mapped, "bindings": _get_bindings(task)}
+        )
         return task
 
     @field_validator("weight_rule", mode="before")

@@ -94,6 +94,7 @@ export const handlers: Array<HttpHandler> = [
   http.get("/api/v2/dags/tutorial_taskflow_api/details", () => HttpResponse.json(MOCK_DAG)),
   http.get("/api/v2/dags/:dagId/details", ({ params }) => HttpResponse.json(buildDag(String(params.dagId)))),
   http.get("/api/v2/dags/:dagId", ({ params }) => HttpResponse.json(buildDag(String(params.dagId)))),
+  http.get("/api/v2/dags/:dagId/tasks", () => HttpResponse.json({ tasks: [], total_entries: 0 })),
   http.get("/api/v2/dags/:dagId/tasks/:taskId", ({ params }) =>
     HttpResponse.json(buildTask(String(params.taskId))),
   ),
