@@ -37,7 +37,15 @@ export const Details = () => {
   // shared through the router outlet, so this tab does not re-open the TI summaries stream.
   const taskInstance = useOutletContext<LightGridTaskInstanceSummary | undefined>();
 
-  const { data: task } = useTaskServiceGetTask({ dagId, taskId }, undefined, { enabled: Boolean(taskId) });
+  // The task is read as serialized for the Dag version the run used, which only the summary knows.
+  // Disabling the query until then is not enough: the breadcrumb caches the latest task under the
+  // same versionless key, and a disabled query still returns a cached entry.
+  const { data: fetchedTask } = useTaskServiceGetTask(
+    { dagId, taskId, versionNumber: taskInstance?.dag_version_number ?? undefined },
+    undefined,
+    { enabled: Boolean(taskId) && taskInstance !== undefined },
+  );
+  const task = taskInstance === undefined ? undefined : fetchedTask;
 
   const childStates = Object.entries(taskInstance?.child_states ?? {});
 
